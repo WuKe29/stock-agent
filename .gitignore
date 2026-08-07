@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.env
+*.egg-info/
+dist/
+build/
+.venv/
+
+# OS / IDE
+.DS_Store
+.idea/
+
+# runtime data (proposal DB, symbol cache)
+data/

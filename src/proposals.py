@@ -1,0 +1,262 @@
+"""Trade proposal store.
+
+A scheduled analysis run never places orders directly. It records *proposals*
+here; each one carries a single-use token and expires, and only an explicit
+confirmation from the owner turns a proposal into a real order.
+
+SQLite because this must survive restarts — an unconfirmed proposal that
+silently vanished (or, worse, one that could be replayed) is a real-money bug.
+"""
+
+import json
+import os
+import secrets
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+from src.config import DATA_DIR, PROPOSAL_TTL_MINUTES
+
+_DB_PATH = os.path.join(DATA_DIR, "proposals.db")
+_lock = threading.Lock()
+
+PENDING, APPROVED, REJECTED, EXECUTED, FAILED, EXPIRED = (
+    "pending", "approved", "rejected", "executed", "failed", "expired"
+)
+
+
+def _conn() -> sqlite3.Connection:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(_DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with _lock, _conn() as c:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS proposals (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                token       TEXT UNIQUE NOT NULL,
+                created_at  TEXT NOT NULL,
+                expires_at  TEXT NOT NULL,
+                session     TEXT NOT NULL,
+                symbol      TEXT NOT NULL,
+                name        TEXT,
+                side        TEXT NOT NULL,
+                quantity    REAL NOT NULL,
+                order_type  TEXT NOT NULL,
+                price       REAL,
+                currency    TEXT,
+                reason      TEXT,
+                conviction  TEXT,
+                status      TEXT NOT NULL,
+                decided_at  TEXT,
+                result      TEXT,
+                snapshot    TEXT,
+                order_id    TEXT,
+                confirm_code TEXT
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_status ON proposals(status)")
+        # additive migrations for databases created by earlier versions
+        have = {r["name"] for r in c.execute("PRAGMA table_info(proposals)")}
+        for col in ("snapshot", "order_id", "confirm_code"):
+            if col not in have:
+                c.execute(f"ALTER TABLE proposals ADD COLUMN {col} TEXT")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_code ON proposals(confirm_code)")
+
+
+def create(
+    *, session: str, symbol: str, name: str, side: str, quantity: float,
+    order_type: str, price: Optional[float], currency: str,
+    reason: str, conviction: str, snapshot: Optional[dict] = None,
+) -> dict[str, Any]:
+    """Record a pending proposal and return it (including its confirm token).
+
+    `snapshot` freezes the market data the decision was based on, so a
+    proposal can be reviewed — or scored — long after the prices have moved.
+    """
+    init_db()
+    now = datetime.now(timezone.utc)
+    row = {
+        "token": secrets.token_urlsafe(24),
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=PROPOSAL_TTL_MINUTES)).isoformat(),
+        "session": session, "symbol": symbol, "name": name,
+        "side": side.lower(), "quantity": float(quantity),
+        "order_type": order_type.upper(), "price": price, "currency": currency,
+        "reason": reason, "conviction": conviction, "status": PENDING,
+        "snapshot": json.dumps(snapshot, ensure_ascii=False) if snapshot else None,
+        "confirm_code": _new_code(),
+    }
+    with _lock, _conn() as c:
+        cur = c.execute(
+            f"INSERT INTO proposals ({','.join(row)}) "
+            f"VALUES ({','.join('?' * len(row))})",
+            list(row.values()),
+        )
+        row["id"] = cur.lastrowid
+    return row
+
+
+# No 0/O/1/I: these get retyped by hand out of a mail client.
+_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def _new_code(length: int = 6) -> str:
+    """Short single-use code quoted in the proposal email and typed into a reply.
+
+    Security rests on the code only existing inside the mail we sent, the same
+    way the web link's token does — a forged From: header alone is not enough.
+    """
+    while True:
+        code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(length))
+        with _conn() as c:   # caller holds _lock
+            hit = c.execute(
+                "SELECT 1 FROM proposals WHERE confirm_code = ? AND status = ?",
+                (code, PENDING),
+            ).fetchone()
+        if not hit:
+            return code
+
+
+def get_by_code(code: str) -> Optional[dict]:
+    """Look up a pending proposal by its emailed confirm code."""
+    init_db()
+    with _lock, _conn() as c:
+        r = c.execute(
+            "SELECT * FROM proposals WHERE confirm_code = ? AND status = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (code.upper(), PENDING),
+        ).fetchone()
+    return dict(r) if r else None
+
+
+def get(token: str) -> Optional[dict]:
+    init_db()
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM proposals WHERE token = ?", (token,)).fetchone()
+    return dict(r) if r else None
+
+
+def list_recent(limit: int = 50) -> list[dict]:
+    init_db()
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM proposals ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def find_pending(symbol: str, side: str) -> Optional[dict]:
+    """An outstanding proposal for the same symbol and direction, if any.
+
+    Used to keep every session of the day from re-filing the same idea.
+    """
+    init_db()
+    now = datetime.now(timezone.utc).isoformat()
+    with _lock, _conn() as c:
+        r = c.execute(
+            "SELECT * FROM proposals WHERE symbol = ? AND side = ? "
+            "AND status = ? AND expires_at > ? ORDER BY id DESC LIMIT 1",
+            (symbol, side.lower(), PENDING, now),
+        ).fetchone()
+    return dict(r) if r else None
+
+
+def recent_decisions(days: int = 7, limit: int = 25) -> list[dict]:
+    """Recently decided proposals, so a run can see how the user responded."""
+    init_db()
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT symbol, name, side, quantity, price, status, conviction, "
+            "created_at, reason FROM proposals WHERE created_at > ? "
+            "ORDER BY id DESC LIMIT ?",
+            (since, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def claim(token: str) -> tuple[Optional[dict], str]:
+    """Atomically move a pending proposal to approved.
+
+    Returns (proposal, reason). `proposal` is None when the claim failed;
+    `reason` is one of: ok / not_found / expired / already_<status>.
+    Single-use by construction: the UPDATE only matches a pending row.
+    """
+    init_db()
+    now = datetime.now(timezone.utc)
+    with _lock, _conn() as c:
+        r = c.execute("SELECT * FROM proposals WHERE token = ?", (token,)).fetchone()
+        if not r:
+            return None, "not_found"
+        p = dict(r)
+        if p["status"] != PENDING:
+            return None, f"already_{p['status']}"
+        if datetime.fromisoformat(p["expires_at"]) < now:
+            c.execute(
+                "UPDATE proposals SET status = ?, decided_at = ? WHERE id = ?",
+                (EXPIRED, now.isoformat(), p["id"]),
+            )
+            return None, "expired"
+        cur = c.execute(
+            "UPDATE proposals SET status = ?, decided_at = ? "
+            "WHERE id = ? AND status = ?",
+            (APPROVED, now.isoformat(), p["id"], PENDING),
+        )
+        if cur.rowcount != 1:          # lost a race with another confirmation
+            return None, "already_claimed"
+        p["status"] = APPROVED
+        return p, "ok"
+
+
+def reject(token: str) -> bool:
+    init_db()
+    now = datetime.now(timezone.utc).isoformat()
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "UPDATE proposals SET status = ?, decided_at = ? "
+            "WHERE token = ? AND status = ?",
+            (REJECTED, now, token, PENDING),
+        )
+    return cur.rowcount == 1
+
+
+def finish(proposal_id: int, *, ok: bool, result: Any, order_id: str = "") -> None:
+    """Record the outcome of an executed (or failed) order."""
+    with _lock, _conn() as c:
+        c.execute(
+            "UPDATE proposals SET status = ?, result = ?, order_id = ? WHERE id = ?",
+            (EXECUTED if ok else FAILED,
+             json.dumps(result, ensure_ascii=False, default=str),
+             order_id or None,
+             proposal_id),
+        )
+
+
+def executed_today() -> int:
+    """Orders actually placed today, for the daily trade cap."""
+    init_db()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _lock, _conn() as c:
+        r = c.execute(
+            "SELECT COUNT(*) AS n FROM proposals WHERE status = ? AND created_at LIKE ?",
+            (EXECUTED, f"{today}%"),
+        ).fetchone()
+    return r["n"]
+
+
+def expire_stale() -> int:
+    """Mark timed-out pending proposals as expired. Returns how many."""
+    init_db()
+    now = datetime.now(timezone.utc)
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "UPDATE proposals SET status = ?, decided_at = ? "
+            "WHERE status = ? AND expires_at < ?",
+            (EXPIRED, now.isoformat(), PENDING, now.isoformat()),
+        )
+    return cur.rowcount

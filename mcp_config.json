@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "stock-analysis": {
+      "command": "python",
+      "args": ["-m", "src.mcp.server"],
+      "cwd": "/Users/wuke/Claude Test/stock-agent",
+      "env": {}
+    }
+  }
+}

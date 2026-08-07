@@ -1,0 +1,16 @@
+services:
+  stock-agent:
+    build: .
+    container_name: stock-agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"          # 只暴露给 NAS 内网；对外访问走反代/隧道
+    env_file:
+      - .env                 # 模型 key、长桥凭据、ACCESS_PASSWORD 都在这里
+    environment:
+      - HOST=0.0.0.0
+    volumes:
+      - ./data:/app/data     # 符号索引缓存持久化
+    # 中国大陆网络环境下如需代理访问 Anthropic/DeepSeek API，取消注释：
+    # environment:
+    #   - https_proxy=http://192.168.x.x:7890

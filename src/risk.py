@@ -1,0 +1,161 @@
+"""Hard risk limits — the floor the model cannot argue its way past.
+
+Two kinds of rule live here:
+
+* **Hard caps** (`check_proposal`) reject a proposal outright. Enforced in code
+  at proposal time, so no amount of model confidence can exceed them.
+* **Forced triggers** (`forced_actions`) fire the other way: when a position
+  breaches the floor, a proposal is filed *even if the run didn't suggest one*.
+  A stop-loss that depends on the model remembering to mention it is not a
+  stop-loss.
+
+Both still end in a proposal the user confirms — nothing here trades on its own.
+
+Percentages are computed within a single currency bucket. Mixing HKD and USD
+into one "portfolio value" would need an FX rate whose staleness we can't
+vouch for, and a wrong denominator silently loosens every limit.
+"""
+
+import os
+from typing import Any, Optional
+
+# --- hard caps -------------------------------------------------------------
+# A single holding may not exceed this share of that currency's portfolio.
+MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "40"))
+# Cash that must remain after a buy, per currency: "HKD:1000,USD:200".
+MIN_CASH_RESERVE = os.getenv("MIN_CASH_RESERVE", "")
+# Ceiling on orders actually executed in a day.
+MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", "10"))
+
+# --- forced triggers -------------------------------------------------------
+# Unrealised loss beyond this forces an exit proposal. 0 disables.
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "15"))
+# Unrealised gain beyond this forces a trim proposal. 0 disables.
+TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0"))
+
+
+def _reserves() -> dict[str, float]:
+    out: dict[str, float] = {}
+    for part in MIN_CASH_RESERVE.split(","):
+        if ":" in part:
+            cur, _, amt = part.partition(":")
+            try:
+                out[cur.strip().upper()] = float(amt)
+            except ValueError:
+                continue
+    return out
+
+
+def limits_text() -> str:
+    """The rules, phrased for the model so it plans inside them."""
+    lines = ["硬性风控（由系统强制执行，超出的提案会被直接拒绝）："]
+    if MAX_POSITION_PCT:
+        lines.append(f"- 单一标的市值不得超过该币种组合的 {MAX_POSITION_PCT:g}%")
+    for cur, amt in _reserves().items():
+        lines.append(f"- 买入后 {cur} 现金不得低于 {amt:g}")
+    if MAX_TRADES_PER_DAY:
+        lines.append(f"- 每日实际成交笔数上限 {MAX_TRADES_PER_DAY} 笔")
+    if STOP_LOSS_PCT:
+        lines.append(f"- 持仓亏损超过 {STOP_LOSS_PCT:g}% 时系统会强制生成清仓提案")
+    if TAKE_PROFIT_PCT:
+        lines.append(f"- 持仓盈利超过 {TAKE_PROFIT_PCT:g}% 时系统会强制生成减仓提案")
+    return "\n".join(lines) + "\n"
+
+
+def _currency_totals(positions: list[dict], cash: list[dict]) -> dict[str, dict]:
+    """Market value and available cash per currency."""
+    out: dict[str, dict] = {}
+    for p in positions:
+        cur = p.get("currency") or ""
+        b = out.setdefault(cur, {"market_value": 0.0, "cash": 0.0})
+        b["market_value"] += p.get("market_value") or 0.0
+    for acct in cash:
+        for c in acct.get("available", []):
+            cur = c.get("currency") or ""
+            b = out.setdefault(cur, {"market_value": 0.0, "cash": 0.0})
+            b["cash"] += c.get("available_cash") or 0.0
+    return out
+
+
+def check_proposal(
+    *, symbol: str, side: str, quantity: float, price: Optional[float],
+    currency: str,
+) -> tuple[bool, str]:
+    """Enforce the hard caps. Returns (allowed, reason_when_blocked)."""
+    from src import proposals
+    from src.portfolio import cash_balances, snapshot
+
+    if MAX_TRADES_PER_DAY and proposals.executed_today() >= MAX_TRADES_PER_DAY:
+        return False, (
+            f"今日成交已达上限 {MAX_TRADES_PER_DAY} 笔，不再接受新提案。"
+        )
+
+    if side != "buy" or not price:
+        return True, ""          # sells only reduce exposure
+
+    port = snapshot()
+    positions = port.get("positions", [])
+    totals = _currency_totals(positions, cash_balances())
+    cur = (currency or "").upper()
+    bucket = totals.get(cur, {"market_value": 0.0, "cash": 0.0})
+    notional = price * quantity
+
+    reserve = _reserves().get(cur)
+    if reserve is not None:
+        remaining = bucket["cash"] - notional
+        if remaining < reserve:
+            return False, (
+                f"买入后 {cur} 现金将剩 {remaining:,.2f}，低于保留额 {reserve:,.2f}。"
+                f"（当前可用 {bucket['cash']:,.2f}）请减少数量。"
+            )
+
+    if MAX_POSITION_PCT:
+        held = sum(p.get("market_value") or 0.0
+                   for p in positions if p["symbol"] == symbol)
+        # buying adds to both the holding and the portfolio it is measured against
+        total_after = bucket["market_value"] + notional
+        if total_after > 0:
+            pct_after = (held + notional) / total_after * 100
+            if pct_after > MAX_POSITION_PCT:
+                return False, (
+                    f"买入后 {symbol} 将占 {cur} 组合的 {pct_after:.1f}%，"
+                    f"超过 {MAX_POSITION_PCT:g}% 上限。请减少数量。"
+                )
+
+    return True, ""
+
+
+def forced_actions(positions: list[dict]) -> list[dict[str, Any]]:
+    """Positions breaching the floor, each with the action that must be proposed."""
+    out = []
+    for p in positions:
+        pct = p.get("pnl_pct")
+        if pct is None or not p.get("price"):
+            continue
+        qty = p.get("quantity") or 0
+        if qty <= 0:
+            continue
+
+        if STOP_LOSS_PCT and pct <= -STOP_LOSS_PCT:
+            out.append({
+                "symbol": p["symbol"], "name": p.get("name", ""),
+                "side": "sell", "quantity": qty, "price": p["price"],
+                "trigger": "stop_loss",
+                "reason": (
+                    f"【强制止损】{p['symbol']} 浮亏 {pct:.2f}%，"
+                    f"已触及 {STOP_LOSS_PCT:g}% 止损线（成本 {p.get('cost_price')}，"
+                    f"现价 {p['price']}）。系统按纪律生成清仓提案。"
+                ),
+            })
+        elif TAKE_PROFIT_PCT and pct >= TAKE_PROFIT_PCT:
+            half = qty / 2
+            out.append({
+                "symbol": p["symbol"], "name": p.get("name", ""),
+                "side": "sell", "quantity": half, "price": p["price"],
+                "trigger": "take_profit",
+                "reason": (
+                    f"【强制止盈】{p['symbol']} 浮盈 {pct:.2f}%，"
+                    f"已触及 {TAKE_PROFIT_PCT:g}% 止盈线。系统生成减半仓提案。"
+                ),
+            })
+    return out

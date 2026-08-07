@@ -1,0 +1,223 @@
+"""LangGraph agent for stock analysis."""
+
+from typing import Optional
+
+from langgraph.prebuilt import create_react_agent
+
+from src.config import (
+    ANTHROPIC_API_KEY,
+    DEEPSEEK_API_KEY,
+    DEFAULT_MODELS,
+    MODEL_NAME,
+    MODEL_PROVIDER,
+    OPENAI_API_KEY,
+    OPENAI_BASE_URL,
+)
+from src.prompts import SYSTEM_PROMPT
+from src.tools import (
+    compare_stocks,
+    fundamental_analysis,
+    get_candlesticks,
+    get_market_movers,
+    get_stock_quote,
+    search_stock_news,
+    search_stock_symbol,
+    technical_analysis,
+)
+
+# Local analysis tools (ta-lib / yfinance / custom logic).
+# Trading, account, and real-time quote tools come from the Longbridge MCP server
+# at runtime and are injected via mcp_tools in create_stock_agent().
+BUILTIN_TOOLS = [
+    search_stock_symbol,
+    get_stock_quote,
+    get_candlesticks,
+    get_market_movers,
+    technical_analysis,
+    fundamental_analysis,
+    compare_stocks,
+    search_stock_news,
+]
+
+# MCP tools that change account or account-adjacent state. A scheduled run is
+# unattended, so it gets none of these — it proposes, the user disposes.
+MUTATING_MCP_TOOLS = frozenset({
+    "submit_order", "cancel_order", "replace_order",
+    "dca_create", "dca_update", "dca_pause", "dca_resume", "dca_stop",
+    "alert_add", "alert_delete", "alert_enable", "alert_disable",
+    "create_watchlist_group", "update_watchlist_group", "delete_watchlist_group",
+    "sharelist_create", "sharelist_delete", "sharelist_add",
+    "sharelist_remove", "sharelist_sort",
+    "topic_create", "topic_create_reply",
+})
+
+
+def _refresh_mcp_token() -> str:
+    """Try to refresh the MCP OAuth2 token using the stored refresh token.
+    Updates .env on success. Returns new access token or empty string."""
+    from src.config import LONGBRIDGE_MCP_REFRESH_TOKEN
+    if not LONGBRIDGE_MCP_REFRESH_TOKEN:
+        return ""
+    try:
+        import requests, re, os
+        r = requests.post(
+            "https://openapi.longbridge.com/oauth2/token",
+            data={"grant_type": "refresh_token", "refresh_token": LONGBRIDGE_MCP_REFRESH_TOKEN},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            new_token = data.get("access_token", "")
+            new_refresh = data.get("refresh_token", LONGBRIDGE_MCP_REFRESH_TOKEN)
+            if new_token:
+                env_path = os.path.join(os.path.dirname(__file__), "../../.env")
+                with open(env_path) as f:
+                    content = f.read()
+                content = re.sub(r"^LONGBRIDGE_MCP_TOKEN=.*", f"LONGBRIDGE_MCP_TOKEN={new_token}", content, flags=re.MULTILINE)
+                content = re.sub(r"^LONGBRIDGE_MCP_REFRESH_TOKEN=.*", f"LONGBRIDGE_MCP_REFRESH_TOKEN={new_refresh}", content, flags=re.MULTILINE)
+                with open(env_path, "w") as f:
+                    f.write(content)
+                print("[agent] MCP token refreshed successfully")
+                return new_token
+    except Exception as e:
+        print(f"[agent] MCP token refresh failed: {e}")
+    return ""
+
+
+def _token_expiring(token: str, within_days: float = 3.0) -> bool:
+    """Check whether a JWT expires within N days (or is already expired)."""
+    try:
+        import base64, json, time
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp", 0)
+        return exp < time.time() + within_days * 86400
+    except Exception:
+        return False  # not a JWT — let the server decide
+
+
+async def load_mcp_tools() -> list:
+    """Load all tools from the Longbridge MCP server (https://mcp.longbridge.com).
+    Uses the OAuth2 token from LONGBRIDGE_MCP_TOKEN; proactively refreshes it
+    when it expires within 3 days, so the refresh token never lapses unused.
+    Returns an empty list if credentials are missing or the server is unreachable."""
+    from src.config import LONGBRIDGE_MCP_TOKEN, LONGBRIDGE_ACCESS_TOKEN
+    token = LONGBRIDGE_MCP_TOKEN or LONGBRIDGE_ACCESS_TOKEN
+    if not token:
+        return []
+    if LONGBRIDGE_MCP_TOKEN and _token_expiring(LONGBRIDGE_MCP_TOKEN):
+        refreshed = _refresh_mcp_token()
+        if refreshed:
+            token = refreshed
+        else:
+            print("[agent] MCP token 过期且续期失败 — 需要到长桥 Connect 页面重新授权")
+    try:
+        from langchain_mcp_adapters.client import MultiServerMCPClient
+        from src.mcp_compat import install as install_mcp_shim
+
+        install_mcp_shim()  # Longbridge sends numeric fields as strings
+        client = MultiServerMCPClient({
+            "longbridge": {
+                "transport": "streamable_http",
+                "url": "https://mcp.longbridge.com/",
+                "headers": {"Authorization": f"Bearer {token}"},
+                "timeout": 30.0,
+            }
+        })
+        tools = await client.get_tools()
+        print(f"[agent] Loaded {len(tools)} tools from Longbridge MCP")
+        load_mcp_tools._client = client
+        return tools
+    except Exception as e:
+        print(f"[agent] Longbridge MCP load failed: {e}")
+        return []
+
+
+def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None):
+    """Create the chat model for the configured provider.
+
+    Providers: anthropic (default), deepseek, openai-compatible (any endpoint
+    that speaks the OpenAI API: Qwen, Moonshot/Kimi, Ollama, vLLM...).
+    The model must support tool calling for the ReAct agent to work.
+    """
+    provider = (provider or MODEL_PROVIDER).lower()
+    model = model_name or MODEL_NAME or DEFAULT_MODELS.get(provider, "")
+
+    if provider == "anthropic":
+        if not ANTHROPIC_API_KEY:
+            raise ValueError("MODEL_PROVIDER=anthropic requires ANTHROPIC_API_KEY in .env")
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(model=model, api_key=ANTHROPIC_API_KEY, max_tokens=8192)
+
+    if provider == "deepseek":
+        if not DEEPSEEK_API_KEY:
+            raise ValueError("MODEL_PROVIDER=deepseek requires DEEPSEEK_API_KEY in .env")
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(
+            model=model,
+            api_key=DEEPSEEK_API_KEY,
+            base_url="https://api.deepseek.com",
+            max_tokens=8192,
+        )
+
+    if provider == "openai-compatible":
+        from langchain_openai import ChatOpenAI
+        if not (OPENAI_BASE_URL and model):
+            raise ValueError(
+                "openai-compatible provider requires OPENAI_BASE_URL and MODEL_NAME in .env"
+            )
+        return ChatOpenAI(
+            model=model,
+            api_key=OPENAI_API_KEY or "not-needed",
+            base_url=OPENAI_BASE_URL,
+            max_tokens=8192,
+        )
+
+    raise ValueError(f"Unknown MODEL_PROVIDER: {provider!r}")
+
+
+def create_stock_agent(
+    mcp_tools: Optional[list] = None,
+    model_name: Optional[str] = None,
+    provider: Optional[str] = None,
+):
+    """Create a stock analysis agent.
+
+    Args:
+        mcp_tools: Additional tools loaded from MCP servers.
+        model_name: Override the default model.
+        provider: Override the provider from .env (anthropic/deepseek/openai-compatible).
+    """
+    llm = create_llm(provider=provider, model_name=model_name)
+
+    tools = list(BUILTIN_TOOLS)
+    if mcp_tools:
+        tools.extend(mcp_tools)
+
+    agent = create_react_agent(
+        model=llm,
+        tools=tools,
+        prompt=SYSTEM_PROMPT,
+    )
+
+    return agent
+
+
+def create_scheduled_agent(mcp_tools: Optional[list] = None):
+    """Agent for unattended scheduled runs: read-only tools plus `propose_trade`.
+
+    Every state-changing MCP tool is stripped out, so the worst a scheduled run
+    can do is file a proposal the user then has to confirm.
+    """
+    from src.prompts import SCHEDULED_PROMPT
+    from src.tools.propose import propose_trade
+
+    llm = create_llm()
+    tools = list(BUILTIN_TOOLS) + [propose_trade]
+    if mcp_tools:
+        kept = [t for t in mcp_tools if t.name not in MUTATING_MCP_TOOLS]
+        dropped = len(mcp_tools) - len(kept)
+        print(f"[scheduler] agent tools: {len(kept)} MCP (dropped {dropped} mutating)")
+        tools.extend(kept)
+
+    return create_react_agent(model=llm, tools=tools, prompt=SCHEDULED_PROMPT)
