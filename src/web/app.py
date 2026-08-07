@@ -346,6 +346,7 @@ async def api_chat(payload: dict = Body(...)):
         _chat_history.append({"role": "user", "content": message})
         _chat_history = _chat_history[-20:]
         parts = []
+        tin = tout = 0
         try:
             async for chunk, meta in agent.astream(
                 {"messages": _chat_history}, stream_mode="messages"
@@ -353,6 +354,10 @@ async def api_chat(payload: dict = Body(...)):
                 if chunk.__class__.__name__ == "ToolMessage":
                     yield _nd({"type": "tool_end", "name": getattr(chunk, "name", "")})
                     continue
+                um = getattr(chunk, "usage_metadata", None)
+                if um:   # final chunk of each model turn (stream_usage=True)
+                    tin += um.get("input_tokens") or 0
+                    tout += um.get("output_tokens") or 0
                 for tc in getattr(chunk, "tool_call_chunks", None) or []:
                     if tc.get("name"):
                         yield _nd({"type": "tool", "name": tc["name"]})
@@ -362,6 +367,9 @@ async def api_chat(payload: dict = Body(...)):
                     yield _nd({"type": "token", "text": text})
 
             _chat_history.append({"role": "assistant", "content": "".join(parts)})
+            from src import usage
+            from src.config import MODEL_NAME
+            usage.record("chat", MODEL_NAME or "default", tin, tout)
             yield _nd({"type": "done"})
         except Exception as e:
             _chat_history.pop()  # drop the failed user turn
@@ -437,6 +445,13 @@ def confirm_reject(token: str):
     return HTMLResponse(_CONFIRM_PAGE.format(
         body=f'<h1>{"已忽略" if ok else "无法忽略"}</h1>'
              f'<div class="msg">{"该提案不会被执行。" if ok else "提案已处理或不存在。"}</div>'))
+
+
+@app.get("/api/usage")
+def api_usage(days: int = Query(7, ge=1, le=90)):
+    """LLM token/cost accounting, grouped by day and by source."""
+    from src import usage
+    return usage.summary(days)
 
 
 @app.get("/api/proposals")

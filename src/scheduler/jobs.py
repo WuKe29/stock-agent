@@ -96,6 +96,11 @@ async def run_session(market: str, phase: str) -> None:
             result = await agent.ainvoke({"messages": [{"role": "user", "content": prompt}]})
             items = list(box["items"])
         summary = _last_text(result)
+
+        from src import usage
+        from src.config import MODEL_NAME
+        tin, tout = usage.usage_from_messages(result.get("messages"))
+        usage.record(f"{market}:{phase}", MODEL_NAME or "default", tin, tout)
     except Exception as e:
         logger.exception("%s: analysis failed", label)
         # The floor must hold even when the model run dies.
@@ -502,11 +507,15 @@ async def daily_report() -> None:
                 f"  #{p['id']} {p['symbol']} {p['side']} {p['quantity']:g} → {p['status']}"
             )
 
+    from src import usage
+    usage_line = usage.today_line()
+    lines += ["", usage_line]
+
     from src.notify.render import daily_report_html
 
     await notify(
         f"📊 每日账户汇总 {datetime.now():%m-%d}",
         "\n".join(lines),
         kind="report",
-        html=daily_report_html(port, balances, recent),
+        html=daily_report_html(port, balances, recent, usage_line=usage_line),
     )

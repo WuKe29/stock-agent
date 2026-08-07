@@ -70,7 +70,10 @@ def _refresh_mcp_token() -> str:
             new_token = data.get("access_token", "")
             new_refresh = data.get("refresh_token", LONGBRIDGE_MCP_REFRESH_TOKEN)
             if new_token:
-                env_path = os.path.join(os.path.dirname(__file__), "../../.env")
+                # src/agent.py -> project root is one level up, not two
+                env_path = os.path.normpath(
+                    os.path.join(os.path.dirname(__file__), "..", ".env")
+                )
                 with open(env_path) as f:
                     content = f.read()
                 content = re.sub(r"^LONGBRIDGE_MCP_TOKEN=.*", f"LONGBRIDGE_MCP_TOKEN={new_token}", content, flags=re.MULTILINE)
@@ -79,9 +82,31 @@ def _refresh_mcp_token() -> str:
                     f.write(content)
                 print("[agent] MCP token refreshed successfully")
                 return new_token
+        else:
+            print(f"[agent] MCP token refresh rejected: HTTP {r.status_code} {r.text[:120]}")
     except Exception as e:
         print(f"[agent] MCP token refresh failed: {e}")
     return ""
+
+
+_MCP_ALERTED: set[str] = set()
+
+
+async def _mcp_alert(key: str, subject: str, text: str) -> None:
+    """Raise a notification about MCP health, once per cause per process.
+
+    Silent degradation is the failure mode this guards against: without it the
+    system quietly falls back to yfinance and the user only notices days later
+    that quotes are delayed and trading tools are gone.
+    """
+    if key in _MCP_ALERTED:
+        return
+    _MCP_ALERTED.add(key)
+    try:
+        from src.notify import notify
+        await notify(subject, text, kind="alert")
+    except Exception as e:
+        print(f"[agent] failed to send MCP alert: {e}")
 
 
 def _token_expiring(token: str, within_days: float = 3.0) -> bool:
@@ -110,8 +135,19 @@ async def load_mcp_tools() -> list:
         if refreshed:
             token = refreshed
         else:
-            print("[agent] MCP token 过期且续期失败 — 需要到长桥 Connect 页面重新授权")
-    try:
+            await _mcp_alert(
+                "refresh_failed",
+                "⚠️ 长桥 MCP token 续期失败",
+                "MCP token 即将过期（或已过期），自动续期没有成功。\n"
+                "过期后 147 个长桥工具（行情/账户/交易）将全部不可用，"
+                "系统会降级到 yfinance 延迟数据。\n\n"
+                "处理：到长桥 Connect 页面重新生成授权码，发给 Agent 重新兑换。",
+            )
+
+    class _AuthDead(Exception):
+        pass
+
+    async def _connect(tok: str) -> list:
         from langchain_mcp_adapters.client import MultiServerMCPClient
         from src.mcp_compat import install as install_mcp_shim
 
@@ -120,17 +156,59 @@ async def load_mcp_tools() -> list:
             "longbridge": {
                 "transport": "streamable_http",
                 "url": "https://mcp.longbridge.com/",
-                "headers": {"Authorization": f"Bearer {token}"},
+                "headers": {"Authorization": f"Bearer {tok}"},
                 "timeout": 30.0,
             }
         })
         tools = await client.get_tools()
-        print(f"[agent] Loaded {len(tools)} tools from Longbridge MCP")
-        load_mcp_tools._client = client
+        load_mcp_tools._client = client   # keep alive while tools are in use
+
+        # tools/list succeeds with ANY token on this server — auth is only
+        # checked when a tool is called. Probe with one cheap read so a dead
+        # token surfaces here, not mid-analysis at 9am.
+        probe = next((t for t in tools if t.name == "quote"), None)
+        if probe is not None:
+            try:
+                await probe.ainvoke({"symbols": ["700.HK"]})
+            except Exception as e:
+                if "401" in str(e):
+                    raise _AuthDead(str(e)) from e
+                # non-auth flake (market closed, transient): tools still valid
         return tools
-    except Exception as e:
-        print(f"[agent] Longbridge MCP load failed: {e}")
+
+    try:
+        tools = await _connect(token)
+    except _AuthDead as auth_err:
+        refreshed = _refresh_mcp_token()
+        if refreshed:
+            try:
+                tools = await _connect(refreshed)
+                print(f"[agent] MCP loaded after token refresh ({len(tools)} tools)")
+                return tools
+            except Exception as e:
+                auth_err = e
+        await _mcp_alert(
+            "auth_dead",
+            "⚠️ 长桥 MCP token 失效，已降级",
+            f"MCP token 无法通过验证（{auth_err}），自动续期也未成功。\n"
+            "长桥工具（行情/账户/交易）全部不可用，已降级到 yfinance 延迟数据。\n\n"
+            "处理：到长桥 Connect 页面重新生成授权码，发给 Agent 重新兑换。",
+        )
+        print(f"[agent] Longbridge MCP auth dead: {auth_err}")
         return []
+    except Exception as first_err:
+        await _mcp_alert(
+            "load_failed",
+            "⚠️ 长桥 MCP 加载失败，已降级",
+            f"连接 MCP 服务失败：{first_err}\n\n"
+            "当前会话没有长桥工具（行情/账户/交易全部不可用），"
+            "已降级到内置 yfinance 工具。行情为延迟数据，交易功能停用。",
+        )
+        print(f"[agent] Longbridge MCP load failed: {first_err}")
+        return []
+
+    print(f"[agent] Loaded {len(tools)} tools from Longbridge MCP (auth OK)")
+    return tools
 
 
 def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None):
@@ -158,6 +236,7 @@ def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None)
             api_key=DEEPSEEK_API_KEY,
             base_url="https://api.deepseek.com",
             max_tokens=8192,
+            stream_usage=True,   # usage_metadata on the final stream chunk
         )
 
     if provider == "openai-compatible":
@@ -171,6 +250,7 @@ def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None)
             api_key=OPENAI_API_KEY or "not-needed",
             base_url=OPENAI_BASE_URL,
             max_tokens=8192,
+            stream_usage=True,
         )
 
     raise ValueError(f"Unknown MODEL_PROVIDER: {provider!r}")

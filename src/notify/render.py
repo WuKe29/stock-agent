@@ -76,7 +76,8 @@ def _section(title: str) -> str:
             f'margin:22px 0 10px;">{title}</div>')
 
 
-def daily_report_html(port: dict, balances: list[dict], today: list[dict]) -> str:
+def daily_report_html(port: dict, balances: list[dict], today: list[dict],
+                      usage_line: str = "") -> str:
     """The end-of-day account summary."""
     parts = []
 
@@ -148,6 +149,11 @@ def daily_report_html(port: dict, balances: list[dict], today: list[dict]) -> st
                      f'style="border-collapse:collapse;border:1px solid {BORDER};">'
                      f"{rows}</table>")
 
+    if usage_line:
+        parts.append(
+            f'<div style="font-size:12px;color:{MUTED};margin-top:20px;'
+            f'padding-top:14px;border-top:1px solid {BORDER};">{usage_line}</div>'
+        )
     return _shell(f"📊 每日账户汇总 · {datetime.now():%m-%d}", "".join(parts))
 
 
