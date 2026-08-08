@@ -185,6 +185,18 @@
     font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer; color: var(--muted);
   }
   .period-tabs span.active { background: var(--accent); color: #fff; }
+  .board-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin: 10px 0 4px; }
+  .board-tabs span {
+    font-size: 12px; padding: 4px 10px; border-radius: 6px;
+    cursor: pointer; color: var(--muted); user-select: none;
+  }
+  .board-tabs span:hover { color: var(--accent); }
+  .board-tabs span.active { background: var(--accent-weak); color: var(--accent); font-weight: 600; }
+  .mv-name { color: var(--muted); font-size: 12px; }
+  .mv-reason {
+    font-size: 11px; color: #d97706; background: rgba(217,119,6,.08);
+    padding: 1px 6px; border-radius: 4px; white-space: nowrap;
+  }
   /* ---- AI chat (full-width bottom panel) ---- */
   #chat-panel { width: 100%; }
   #chat-messages {
@@ -257,9 +269,16 @@
   <div class="col">
     <div class="panel">
       <h2>市场行情榜</h2>
-      <div class="tabs">
-        <button id="tab-us" class="active" onclick="loadMovers('US')">美股</button>
-        <button id="tab-hk" onclick="loadMovers('HK')">港股</button>
+      <div class="tabs" id="mkt-tabs">
+        <button data-mkt="US" class="active">美股</button>
+        <button data-mkt="HK">港股</button>
+      </div>
+      <div class="board-tabs" id="board-tabs">
+        <span data-board="gainers" class="active">涨幅</span>
+        <span data-board="losers">跌幅</span>
+        <span data-board="active">成交额</span>
+        <span data-board="anomaly">异动</span>
+        <span data-board="watchlist">自选</span>
       </div>
       <div id="movers"><div class="loading">加载中...</div></div>
     </div>
@@ -486,25 +505,94 @@ function renderChart(d) {
   }, true);
 }
 
-async function loadMovers(market) {
-  document.getElementById('tab-us').className = market === 'US' ? 'active' : '';
-  document.getElementById('tab-hk').className = market === 'HK' ? 'active' : '';
+let mktMarket = 'US', mktBoard = 'gainers', mktSeq = 0;
+
+document.getElementById('mkt-tabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-mkt]');
+  if (!b) return;
+  mktMarket = b.dataset.mkt;
+  document.querySelectorAll('#mkt-tabs button').forEach(x => x.classList.toggle('active', x === b));
+  loadMovers();
+});
+document.getElementById('board-tabs').addEventListener('click', e => {
+  const s = e.target.closest('span[data-board]');
+  if (!s) return;
+  mktBoard = s.dataset.board;
+  document.querySelectorAll('#board-tabs span').forEach(x => x.classList.toggle('active', x === s));
+  loadMovers();
+});
+
+// Longbridge returns bare HK codes (700.HK); the quote route wants 0700
+const toQuery = sym => sym.endsWith('.HK') ? sym.slice(0, -3).padStart(4, '0') : sym;
+
+function moversTable(rows, opts = {}) {
+  if (!rows.length) return '<div class="loading">暂无数据</div>';
+  const lastCol = opts.reason ? '原因' : (opts.turnover ? '成交额' : '涨跌幅');
+  return `<table>
+    <tr><th>股票</th><th style="text-align:right">价格</th><th style="text-align:right">${lastCol}</th></tr>
+    ${rows.map(m => {
+      const pct = m.change_pct;
+      const pctTxt = pct == null ? '—'
+        : `<span class="${pct >= 0 ? 'up' : 'down'}">${pct >= 0 ? '+' : ''}${pct}%</span>`;
+      let last = pctTxt;
+      if (opts.reason && m.reason) last = `<span class="mv-reason">${m.reason}</span> ${pctTxt}`;
+      // `balance` is already in the listing currency; the API labels its unit
+      // as 万 but the value is raw — verified equal to the quote API's turnover.
+      else if (opts.turnover && m.turnover != null) last = `${fmtBig(m.turnover)} ${pctTxt}`;
+      return `<tr class="clickable" onclick="quickLoad('${toQuery(m.symbol)}')">
+        <td>${m.symbol}<br><span class="mv-name">${m.name || ''}</span></td>
+        <td style="text-align:right">${fmt(m.price, 3)}</td>
+        <td style="text-align:right">${last}</td>
+      </tr>`;
+    }).join('')}
+  </table>`;
+}
+
+async function loadMovers() {
   const el = document.getElementById('movers');
+  const seq = ++mktSeq;                      // drop responses from stale tab clicks
   el.innerHTML = '<div class="loading">加载中...</div>';
   try {
-    const r = await fetch(`/api/movers?market=${market}`);
-    const d = await r.json();
-    el.innerHTML = `<table>
-      <tr><th>代码</th><th>价格</th><th>涨跌幅</th></tr>
-      ${d.movers.map(m => `
-        <tr class="clickable" onclick="quickLoad('${m.symbol.replace('.HK','')}')">
-          <td>${m.symbol}</td>
-          <td>${fmt(m.price, 3)}</td>
-          <td class="${m.change_pct >= 0 ? 'up' : 'down'}">${m.change_pct >= 0 ? '+' : ''}${m.change_pct}%</td>
-        </tr>`).join('')}
-    </table>`;
+    const url = mktBoard === 'watchlist'
+      ? '/api/watchlist'
+      : `/api/movers?market=${mktMarket}&board=${mktBoard}`;
+    const d = await (await fetch(url)).json();
+    if (seq !== mktSeq) return;
+
+    if (mktBoard === 'watchlist') {
+      if (d.error) { el.innerHTML = `<div class="loading">${d.error}</div>`; return; }
+      const groups = (d.groups || []).length > 1
+        ? `<div class="board-tabs">${d.groups.map(g =>
+            `<span class="${g === d.name ? 'active' : ''}" onclick="loadWatchlist('${g}')">${g}</span>`
+          ).join('')}</div>` : '';
+      el.innerHTML = groups + moversTable(d.items || []);
+    } else if (!(d.movers || []).length && d.note) {
+      el.innerHTML = `<div class="loading">${d.note}</div>`;
+    } else {
+      el.innerHTML = moversTable(d.movers || [], {
+        reason: mktBoard === 'anomaly',
+        turnover: mktBoard === 'active',
+      });
+    }
   } catch (e) {
-    el.innerHTML = `<div class="loading">加载失败</div>`;
+    if (seq === mktSeq) el.innerHTML = '<div class="loading">加载失败</div>';
+  }
+}
+
+async function loadWatchlist(group) {
+  const el = document.getElementById('movers');
+  const seq = ++mktSeq;
+  el.innerHTML = '<div class="loading">加载中...</div>';
+  try {
+    const d = await (await fetch(`/api/watchlist?group=${encodeURIComponent(group)}`)).json();
+    if (seq !== mktSeq) return;
+    const groups = (d.groups || []).length > 1
+      ? `<div class="board-tabs">${d.groups.map(g =>
+          `<span class="${g === d.name ? 'active' : ''}" onclick="loadWatchlist('${g}')">${g}</span>`
+        ).join('')}</div>` : '';
+    el.innerHTML = groups + moversTable(d.items || []);
+  } catch (e) {
+    if (seq === mktSeq) el.innerHTML = '<div class="loading">加载失败</div>';
   }
 }
 
@@ -702,7 +790,7 @@ chatInput.addEventListener('keydown', e => {
 
 // initial load
 loadStock();
-loadMovers('US');
+loadMovers();
 loadPositions();
 </script>
 </body>
