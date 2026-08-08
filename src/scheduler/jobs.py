@@ -67,7 +67,12 @@ async def run_session(market: str, phase: str) -> None:
     from src.portfolio import cash_balances, snapshot
     from src.tools.propose import collecting
 
-    port = snapshot()
+    # Both are synchronous Longbridge calls. Left on the event loop they would
+    # freeze every other job and the Telegram button listener whenever the API
+    # is slow — exactly when a confirmation most needs to get through.
+    port = await asyncio.to_thread(snapshot)
+    balances = await asyncio.to_thread(cash_balances)
+
     holdings = "\n".join(
         f"- {p['symbol']} {p['name']}: {p['quantity']} 股, 成本 {p['cost_price']}, "
         f"现价 {p.get('price')}, 盈亏 {p.get('pnl')} ({p.get('pnl_pct')}%)"
@@ -75,7 +80,7 @@ async def run_session(market: str, phase: str) -> None:
     ) or "（当前无持仓）"
     cash = "\n".join(
         f"- {b['currency']}: 净资产 {b['net_assets']}, 现金 {b['total_cash']}"
-        for b in cash_balances()
+        for b in balances
     ) or "（无法获取现金余额）"
 
     now = datetime.now(ZoneInfo(MARKET_TZ[market]))
@@ -416,15 +421,20 @@ def _place_order(p: dict) -> str:
 
     from longport.openapi import OrderSide, OrderType, TimeInForceType
 
-    from src.datasource import _lb_trade_ctx
-    from src.tools.trading import _to_lb_symbol
+    from src.datasource import _lb_trade_ctx, to_lb_symbol
 
     ctx = _lb_trade_ctx()
     if ctx is None:
         raise RuntimeError("长桥交易接口未连接")
 
+    lb_symbol = to_lb_symbol(p["symbol"])
+    if lb_symbol is None:
+        # Indexes and unsupported exchanges have no tradable Longbridge symbol.
+        # Better to fail loudly than to hand the broker something malformed.
+        raise RuntimeError(f"{p['symbol']} 无法转换为长桥可交易代码，拒绝下单")
+
     kwargs = dict(
-        symbol=_to_lb_symbol(p["symbol"]),
+        symbol=lb_symbol,
         order_type=OrderType.LO if p["order_type"] == "LO" else OrderType.MO,
         side=OrderSide.Buy if p["side"] == "buy" else OrderSide.Sell,
         submitted_quantity=Decimal(str(p["quantity"])),
@@ -468,7 +478,7 @@ async def daily_report() -> None:
     """End-of-day account summary, emailed (and pushed if Telegram is on)."""
     from src.portfolio import cash_balances, snapshot
 
-    port = snapshot()
+    port = await asyncio.to_thread(snapshot)   # synchronous Longbridge call
     if port.get("error"):
         await notify("每日账户汇总", f"无法获取持仓：{port['error']}", kind="alert")
         return
@@ -490,7 +500,7 @@ async def daily_report() -> None:
     for cur, t in (port.get("totals") or {}).items():
         lines.append(f"  {cur}: 市值 {t['market_value']:,.2f} · 盈亏 {t['pnl']:+,.2f}")
 
-    balances = cash_balances()
+    balances = await asyncio.to_thread(cash_balances)
     if balances:
         lines += ["", "账户资金"]
         for b in balances:
@@ -498,10 +508,12 @@ async def daily_report() -> None:
                 f"  {b['currency']}: 净资产 {b['net_assets']} · 现金 {b['total_cash']}"
             )
 
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    recent = [p for p in proposals.list_recent(30) if p["created_at"][:10] == today]
+    # Rolling 24h, not a calendar day: this report goes out at the HK close and
+    # covers the US session that ended that morning, which carries the previous
+    # UTC date.
+    recent = proposals.list_since(24)
     if recent:
-        lines += ["", "今日提案"]
+        lines += ["", "近 24 小时提案"]
         for p in recent:
             lines.append(
                 f"  #{p['id']} {p['symbol']} {p['side']} {p['quantity']:g} → {p['status']}"

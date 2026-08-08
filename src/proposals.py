@@ -28,8 +28,19 @@ PENDING, APPROVED, REJECTED, EXECUTED, FAILED, EXPIRED = (
 
 def _conn() -> sqlite3.Connection:
     os.makedirs(DATA_DIR, exist_ok=True)
-    conn = sqlite3.connect(_DB_PATH, timeout=10)
+    # timeout doubles as SQLite's busy_timeout: how long a writer waits for a
+    # lock instead of failing outright.
+    conn = sqlite3.connect(_DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    # Writes arrive from several threads at once: scheduled runs file
+    # proposals via asyncio.to_thread while a Telegram confirmation lands on
+    # another. The default rollback journal takes a database-wide write lock,
+    # so those collide precisely when it hurts most — the moment a
+    # confirmation is being recorded. WAL lets readers and one writer coexist,
+    # and keeps a separately launched CLI or scheduler process from blocking
+    # the web app. The setting persists in the database file, so this is a
+    # no-op after the first connection.
+    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -146,6 +157,25 @@ def list_recent(limit: int = 50) -> list[dict]:
     with _lock, _conn() as c:
         rows = c.execute(
             "SELECT * FROM proposals ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_since(hours: int, limit: int = 200) -> list[dict]:
+    """Proposals filed within the last `hours`, newest first.
+
+    The daily report needs a rolling window, not a calendar day. It goes out at
+    the Hong Kong close and is meant to cover the US session that ended earlier
+    that morning — which, in UTC, was filed on the *previous* date. Filtering by
+    "today" in any single timezone drops exactly the session the report claims
+    to summarise.
+    """
+    init_db()
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM proposals WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+            (cutoff, limit),
         ).fetchall()
     return [dict(r) for r in rows]
 

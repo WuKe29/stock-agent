@@ -1,5 +1,7 @@
 """LangGraph agent for stock analysis."""
 
+import logging
+import threading
 from typing import Optional
 
 from langgraph.prebuilt import create_react_agent
@@ -24,6 +26,8 @@ from src.tools import (
     search_stock_symbol,
     technical_analysis,
 )
+
+logger = logging.getLogger(__name__)
 
 # Local analysis tools (ta-lib / yfinance / custom logic).
 # Trading, account, and real-time quote tools come from the Longbridge MCP server
@@ -52,40 +56,86 @@ MUTATING_MCP_TOOLS = frozenset({
 })
 
 
-def _refresh_mcp_token() -> str:
-    """Try to refresh the MCP OAuth2 token using the stored refresh token.
-    Updates .env on success. Returns new access token or empty string."""
-    from src.config import LONGBRIDGE_MCP_REFRESH_TOKEN
-    if not LONGBRIDGE_MCP_REFRESH_TOKEN:
-        return ""
+def _store_mcp_tokens(access: str, refresh: str) -> None:
+    """Persist rotated tokens to .env *and* to this process.
+
+    Writing only the file leaves `src.config` holding the token it read at
+    import time, so the next agent rebuild reconnects with the stale one,
+    fails, and refreshes again. When the provider rotates refresh tokens on
+    use, that second refresh presents an already-spent token and kills the
+    whole chain — re-authorising by hand is the only way back.
+    """
+    import os
+    import re
+
+    from src import config
+
+    env_path = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".env"))
     try:
-        import requests, re, os
-        r = requests.post(
-            "https://openapi.longbridge.com/oauth2/token",
-            data={"grant_type": "refresh_token", "refresh_token": LONGBRIDGE_MCP_REFRESH_TOKEN},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            new_token = data.get("access_token", "")
-            new_refresh = data.get("refresh_token", LONGBRIDGE_MCP_REFRESH_TOKEN)
-            if new_token:
-                # src/agent.py -> project root is one level up, not two
-                env_path = os.path.normpath(
-                    os.path.join(os.path.dirname(__file__), "..", ".env")
-                )
-                with open(env_path) as f:
-                    content = f.read()
-                content = re.sub(r"^LONGBRIDGE_MCP_TOKEN=.*", f"LONGBRIDGE_MCP_TOKEN={new_token}", content, flags=re.MULTILINE)
-                content = re.sub(r"^LONGBRIDGE_MCP_REFRESH_TOKEN=.*", f"LONGBRIDGE_MCP_REFRESH_TOKEN={new_refresh}", content, flags=re.MULTILINE)
-                with open(env_path, "w") as f:
-                    f.write(content)
-                print("[agent] MCP token refreshed successfully")
-                return new_token
-        else:
-            print(f"[agent] MCP token refresh rejected: HTTP {r.status_code} {r.text[:120]}")
-    except Exception as e:
-        print(f"[agent] MCP token refresh failed: {e}")
+        with open(env_path) as f:
+            content = f.read()
+        for key, value in (("LONGBRIDGE_MCP_TOKEN", access),
+                           ("LONGBRIDGE_MCP_REFRESH_TOKEN", refresh)):
+            if re.search(rf"^{key}=", content, re.MULTILINE):
+                content = re.sub(rf"^{key}=.*", f"{key}={value}", content, flags=re.MULTILINE)
+            else:
+                content = content.rstrip("\n") + f"\n{key}={value}\n"
+        with open(env_path, "w") as f:
+            f.write(content)
+    except OSError as e:
+        # A read-only deploy still gets a working token for this process.
+        logger.warning("could not persist refreshed MCP token to .env: %s", e)
+
+    os.environ["LONGBRIDGE_MCP_TOKEN"] = access
+    os.environ["LONGBRIDGE_MCP_REFRESH_TOKEN"] = refresh
+    config.LONGBRIDGE_MCP_TOKEN = access
+    config.LONGBRIDGE_MCP_REFRESH_TOKEN = refresh
+
+
+_refresh_lock = threading.Lock()
+
+
+def _refresh_mcp_token() -> str:
+    """Exchange the stored refresh token for a new access token.
+
+    Serialised, because the scheduler and the web chat share this process and
+    both rebuild their agent independently. The provider rotates the refresh
+    token on use, so two concurrent refreshes would spend the same token twice
+    and leave the loser holding a credential the server has already retired.
+    Callers that queued behind the lock take the token the winner obtained.
+    """
+    from src import config
+
+    seen = config.LONGBRIDGE_MCP_TOKEN
+    with _refresh_lock:
+        # Someone refreshed while we waited — use theirs rather than burning
+        # the (now rotated) refresh token a second time.
+        if config.LONGBRIDGE_MCP_TOKEN != seen:
+            return config.LONGBRIDGE_MCP_TOKEN
+
+        refresh_token = config.LONGBRIDGE_MCP_REFRESH_TOKEN
+        if not refresh_token:
+            return ""
+        try:
+            import requests
+            r = requests.post(
+                "https://openapi.longbridge.com/oauth2/token",
+                data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                new_token = data.get("access_token", "")
+                if new_token:
+                    _store_mcp_tokens(
+                        new_token, data.get("refresh_token", refresh_token))
+                    logger.info("MCP token refreshed successfully")
+                    return new_token
+            else:
+                logger.error("MCP token refresh rejected: HTTP %s %s",
+                             r.status_code, r.text[:120])
+        except Exception as e:
+            logger.error("MCP token refresh failed: %s", e)
     return ""
 
 
