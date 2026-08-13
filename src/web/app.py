@@ -20,6 +20,7 @@ from src.logging_setup import configure as configure_logging
 # Before any other src import, so nothing logs into the void on the way up.
 configure_logging()
 
+from src import conversations
 from src.tools.market_data import _normalize_symbol
 from src.tools.symbols import search_symbols
 
@@ -422,7 +423,6 @@ def api_compare(symbols: str = Query(..., description="Comma-separated symbols")
 
 _agent = None
 _agent_lock = None
-_chat_history: list = []
 
 
 async def _get_agent():
@@ -465,21 +465,33 @@ async def api_chat(payload: dict = Body(...)):
     if not message:
         raise HTTPException(status_code=400, detail="empty message")
 
+    raw_id = payload.get("conversation_id")
+    conversation_id = int(raw_id) if raw_id else 0
+    if conversation_id and not conversations.exists(conversation_id):
+        conversation_id = 0          # deleted mid-conversation; start a fresh one
+    new_conversation = not conversation_id
+    if new_conversation:
+        conversation_id = conversations.create(message)
+
     async def gen():
-        global _chat_history
         try:
             agent = await _get_agent()
         except Exception as e:
             yield _nd({"type": "error", "text": f"Agent 初始化失败：{e}（请检查 .env 中的模型配置）"})
             return
 
-        _chat_history.append({"role": "user", "content": message})
-        _chat_history = _chat_history[-20:]
+        # Announce the id first so a brand-new conversation is addressable even
+        # if the answer fails halfway through.
+        yield _nd({"type": "conversation", "id": conversation_id,
+                   "new": new_conversation})
+
+        conversations.add_message(conversation_id, "user", message)
+        history = conversations.context(conversation_id)
         parts = []
         tin = tout = 0
         try:
             async for chunk, meta in agent.astream(
-                {"messages": _chat_history}, stream_mode="messages"
+                {"messages": history}, stream_mode="messages"
             ):
                 if chunk.__class__.__name__ == "ToolMessage":
                     yield _nd({"type": "tool_end", "name": getattr(chunk, "name", "")})
@@ -496,13 +508,19 @@ async def api_chat(payload: dict = Body(...)):
                     parts.append(text)
                     yield _nd({"type": "token", "text": text})
 
-            _chat_history.append({"role": "assistant", "content": "".join(parts)})
+            conversations.add_message(conversation_id, "assistant", "".join(parts))
             from src import usage
             from src.config import MODEL_NAME
             usage.record("chat", MODEL_NAME or "default", tin, tout)
             yield _nd({"type": "done"})
         except Exception as e:
-            _chat_history.pop()  # drop the failed user turn
+            logger.exception("chat failed in conversation %s", conversation_id)
+            # Roll the failed turn back so the stored history only ever holds
+            # question/answer pairs.
+            conversations.drop_last_message(conversation_id)
+            if new_conversation and conversations.is_empty(conversation_id):
+                conversations.delete(conversation_id)
+                yield _nd({"type": "conversation", "id": 0, "new": False})
             yield _nd({"type": "error", "text": str(e)})
 
     return StreamingResponse(gen(), media_type="application/x-ndjson")
@@ -510,10 +528,49 @@ async def api_chat(payload: dict = Body(...)):
 
 @app.post("/api/chat/clear")
 def api_chat_clear():
-    global _chat_history, _agent, _agent_lock
-    _chat_history = []
+    """Rebuild the agent, picking up any tool or credential changes.
+
+    Conversations are no longer discarded here — they're addressable records
+    now, deleted individually through /api/conversations/{id}.
+    """
+    global _agent, _agent_lock
     _agent = None
     _agent_lock = None
+    return {"ok": True}
+
+
+# ------------------------------------------------------------ conversations
+
+@app.get("/api/conversations")
+def api_conversations():
+    return {"conversations": conversations.list_all()}
+
+
+@app.get("/api/conversations/{conversation_id}")
+def api_conversation(conversation_id: int):
+    if not conversations.exists(conversation_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return {
+        "id": conversation_id,
+        "messages": conversations.messages(conversation_id),
+    }
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def api_conversation_delete(conversation_id: int):
+    if not conversations.delete(conversation_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    logger.info("conversation %s deleted", conversation_id)
+    return {"ok": True}
+
+
+@app.post("/api/conversations/{conversation_id}/rename")
+def api_conversation_rename(conversation_id: int, payload: dict = Body(...)):
+    title = str(payload.get("title", "")).strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="empty title")
+    if not conversations.rename(conversation_id, title):
+        raise HTTPException(status_code=404, detail="conversation not found")
     return {"ok": True}
 
 

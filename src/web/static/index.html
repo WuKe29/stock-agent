@@ -199,6 +199,41 @@
   }
   /* ---- AI chat (full-width bottom panel) ---- */
   #chat-panel { width: 100%; }
+  /* history rail beside the transcript */
+  .chat-body { display: flex; gap: 16px; align-items: stretch; }
+  #chat-sidebar {
+    width: 220px; flex: 0 0 220px;
+    border-right: 1px solid var(--border);
+    padding-right: 14px;
+    display: flex; flex-direction: column;
+  }
+  .cv-head { font-size: 12px; color: var(--muted); margin-bottom: 8px; font-weight: 500; }
+  #cv-list { overflow-y: auto; max-height: 480px; display: flex; flex-direction: column; gap: 4px; }
+  .cv-item {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 10px; border-radius: 8px; cursor: pointer;
+    font-size: 13px; color: var(--text); border: 1px solid transparent;
+  }
+  .cv-item:hover { background: var(--accent-weak); }
+  .cv-item.active { background: var(--accent-weak); border-color: var(--accent); }
+  .cv-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cv-meta { font-size: 11px; color: var(--muted); }
+  /* the delete control only appears on the row you're pointing at, so it can't
+     be hit while scanning the list */
+  .cv-del {
+    opacity: 0; border: none; background: none; cursor: pointer;
+    color: var(--muted); font-size: 14px; padding: 0 2px; line-height: 1;
+  }
+  .cv-item:hover .cv-del { opacity: 1; }
+  .cv-del:hover { color: var(--up); }
+  .cv-empty { font-size: 12px; color: var(--muted); padding: 10px 4px; }
+  .chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  @media (max-width: 800px) {
+    .chat-body { flex-direction: column; }
+    #chat-sidebar { width: 100%; flex: none; border-right: none;
+                    border-bottom: 1px solid var(--border); padding: 0 0 12px; }
+    #cv-list { max-height: 160px; }
+  }
   #chat-messages {
     height: 480px;
     overflow-y: auto;
@@ -295,14 +330,20 @@
 <div class="panel" id="chat-panel">
   <div class="chat-head">
     <h2>🤖 AI 分析助手</h2>
-    <button class="chat-clear" onclick="clearChat()">清空</button>
+    <button class="chat-clear" onclick="newChat()">＋ 新对话</button>
   </div>
-  <div id="chat-messages">
-    <div class="msg ai">你好！我是股票分析助手，可以帮你分析个股、对比标的、解读技术指标、查询你的长桥账户持仓，并给出买卖建议。试试问我：<br><br>· 腾讯现在能买吗？<br>· 对比一下英伟达和AMD<br>· 查一下我的持仓和账户余额<br>· 港股今天哪些股票值得关注？</div>
-  </div>
-  <div class="chat-input-row">
-    <input id="chat-input" placeholder="问我任何股票问题..." autocomplete="off">
-    <button id="chat-send" onclick="sendChat()">发送</button>
+  <div class="chat-body">
+    <aside id="chat-sidebar">
+      <div class="cv-head">对话历史</div>
+      <div id="cv-list"><div class="cv-empty">加载中…</div></div>
+    </aside>
+    <div class="chat-main">
+      <div id="chat-messages"></div>
+      <div class="chat-input-row">
+        <input id="chat-input" placeholder="问我任何股票问题..." autocomplete="off">
+        <button id="chat-send" onclick="sendChat()">发送</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -695,6 +736,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- AI chat ----------
 const chatBox = document.getElementById('chat-messages');
+let currentConv = 0;   // 0 = not started; the next message opens a thread
 const chatInput = document.getElementById('chat-input');
 const chatSend = document.getElementById('chat-send');
 const TOOL_NAMES = {
@@ -738,7 +780,7 @@ async function sendChat() {
     const resp = await fetch('/api/chat', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: msg}),
+      body: JSON.stringify({message: msg, conversation_id: currentConv || null}),
     });
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -753,7 +795,10 @@ async function sendChat() {
         buf = buf.slice(i + 1);
         if (!line) continue;
         const ev = JSON.parse(line);
-        if (ev.type === 'tool') {
+        if (ev.type === 'conversation') {
+          currentConv = ev.id;
+          if (ev.new) loadConversations();   // a new thread joins the rail
+        } else if (ev.type === 'tool') {
           statusDiv.textContent = `🔧 ${TOOL_NAMES[ev.name] || ev.name}...`;
         } else if (ev.type === 'token') {
           if (!aiDiv) { statusDiv.remove(); aiDiv = addMsg('ai', ''); }
@@ -766,6 +811,7 @@ async function sendChat() {
       }
     }
     if (!aiDiv) statusDiv.remove();
+    loadConversations();       // refresh ordering and message counts
   } catch (e) {
     statusDiv.remove();
     addMsg('err', '请求失败：' + e.message);
@@ -775,10 +821,85 @@ async function sendChat() {
   }
 }
 
+// ---------- conversation history ----------
+const WELCOME = '你好！我是股票分析助手，可以帮你分析个股、对比标的、解读技术指标、查询你的长桥账户持仓，并给出买卖建议。试试问我：\n\n· 腾讯现在能买吗？\n· 对比一下英伟达和AMD\n· 查一下我的持仓和账户余额\n· 港股今天哪些股票值得关注？';
+
+function showWelcome() {
+  chatBox.innerHTML = '';
+  addMsg('ai', WELCOME);
+}
+
+function newChat() {
+  currentConv = 0;             // the next message opens a fresh thread
+  showWelcome();
+  markActive();
+  chatInput.focus();
+}
+
+function markActive() {
+  document.querySelectorAll('.cv-item').forEach(el => {
+    el.classList.toggle('active', Number(el.dataset.id) === currentConv);
+  });
+}
+
+async function loadConversations() {
+  try {
+    const r = await fetch('/api/conversations');
+    const d = await r.json();
+    const list = document.getElementById('cv-list');
+    if (!d.conversations.length) {
+      list.innerHTML = '<div class="cv-empty">还没有对话记录</div>';
+      return;
+    }
+    list.innerHTML = d.conversations.map(c => `
+      <div class="cv-item" data-id="${c.id}" onclick="openConversation(${c.id})">
+        <span class="cv-title" title="${esc(c.title)}">${esc(c.title)}</span>
+        <span class="cv-meta">${c.message_count}</span>
+        <button class="cv-del" title="删除"
+                onclick="event.stopPropagation();deleteConversation(${c.id})">✕</button>
+      </div>`).join('');
+    markActive();
+  } catch (e) { /* the rail is optional; never block chatting on it */ }
+}
+
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function openConversation(id) {
+  try {
+    const r = await fetch(`/api/conversations/${id}`);
+    if (!r.ok) throw new Error('not found');
+    const d = await r.json();
+    currentConv = id;
+    chatBox.innerHTML = '';
+    for (const m of d.messages) {
+      if (m.role === 'assistant') renderAI(addMsg('ai', ''), m.content);
+      else addMsg('user', m.content);
+    }
+    chatBox.scrollTop = chatBox.scrollHeight;
+    markActive();
+  } catch (e) {
+    addMsg('err', '无法打开该对话：' + e.message);
+  }
+}
+
+async function deleteConversation(id) {
+  if (!confirm('删除这条对话记录？此操作不可恢复。')) return;
+  try {
+    const r = await fetch(`/api/conversations/${id}`, {method: 'DELETE'});
+    if (!r.ok) throw new Error('删除失败');
+    // Deleting the thread you're reading leaves the transcript orphaned, so
+    // drop back to a blank one rather than showing messages that no longer exist.
+    if (id === currentConv) newChat();
+    loadConversations();
+  } catch (e) {
+    alert('删除失败：' + e.message);
+  }
+}
+
 async function clearChat() {
   await fetch('/api/chat/clear', {method: 'POST'});
-  chatBox.innerHTML = '';
-  addMsg('ai', '对话已清空，有什么想问的？');
 }
 
 let _chatComposing = false;
@@ -792,6 +913,8 @@ chatInput.addEventListener('keydown', e => {
 loadStock();
 loadMovers();
 loadPositions();
+showWelcome();
+loadConversations();
 </script>
 </body>
 </html>
