@@ -4,13 +4,41 @@ services:
     container_name: stock-agent
     restart: unless-stopped
     ports:
-      - "8000:8000"          # 只暴露给 NAS 内网；对外访问走反代/隧道
+      # Bound to the NAS LAN only. Outside access should go through a reverse
+      # proxy or a tunnel, never by opening this port to the internet — the
+      # dashboard can place trades.
+      - "8000:8000"
     env_file:
-      - .env                 # 模型 key、长桥凭据、ACCESS_PASSWORD 都在这里
+      - .env                 # model keys, Longbridge credentials, ACCESS_PASSWORD
     environment:
-      - HOST=0.0.0.0
+      - HOST=0.0.0.0         # bind inside the container, not just loopback
+      # Report timestamps and log lines use local time. Session scheduling is
+      # timezone-explicit in code, so this only affects what you read.
+      - TZ=Asia/Hong_Kong
+      # The proxy in .env points at 127.0.0.1, which inside a container means
+      # the container itself. Override it here with an address the NAS can
+      # reach, or leave TELEGRAM_PROXY empty if the NAS reaches Telegram
+      # directly. Getting this wrong costs you every trade notification.
+      # - TELEGRAM_PROXY=http://192.168.1.x:7890
+      # - https_proxy=http://192.168.1.x:7890
     volumes:
-      - ./data:/app/data     # 符号索引缓存持久化
-    # 中国大陆网络环境下如需代理访问 Anthropic/DeepSeek API，取消注释：
-    # environment:
-    #   - https_proxy=http://192.168.x.x:7890
+      # Proposals database and symbol cache. Losing this loses pending
+      # proposals and the decision history the agent reads on each run.
+      - ./data:/app/data
+      # Writable, not read-only: the Longbridge MCP token rotates roughly every
+      # 14 days and the app writes the new pair back here. With env_file alone
+      # the file doesn't exist in the container, so a refresh survives only
+      # until the next restart — after which it reconnects with a spent token.
+      - ./.env:/app/.env
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/status',timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"      # an always-on service will fill a disk otherwise
+        max-file: "5"

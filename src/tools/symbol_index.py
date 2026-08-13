@@ -9,10 +9,13 @@ Longbridge fetch and pinyin generation only happen on first use.
 """
 
 import json
+import logging
 import re
 import time
 from pathlib import Path
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 _CACHE_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "symbol_index.json"
 _CACHE_TTL = 7 * 24 * 3600  # 7 days
@@ -90,7 +93,7 @@ def _load_index() -> Optional[list[dict]]:
             data = json.loads(_CACHE_FILE.read_text())
             if time.time() - data.get("ts", 0) < _CACHE_TTL:
                 _INDEX = data["records"]
-                print(f"[symbol_index] Loaded {len(_INDEX)} symbols from cache")
+                logger.info("loaded %d symbols from cache", len(_INDEX))
                 return _INDEX
     except Exception:
         pass
@@ -101,10 +104,10 @@ def _load_index() -> Optional[list[dict]]:
         _INDEX = records
         _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
         _CACHE_FILE.write_text(json.dumps({"ts": time.time(), "records": records}, ensure_ascii=False))
-        print(f"[symbol_index] Built index with {len(records)} symbols")
+        logger.info("built index with %d symbols", len(records))
         return _INDEX
     except Exception as e:
-        print(f"[symbol_index] Build failed: {e}")
+        logger.error("symbol index build failed: %s", e)
         return None
 
 

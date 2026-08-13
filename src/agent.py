@@ -156,7 +156,7 @@ async def _mcp_alert(key: str, subject: str, text: str) -> None:
         from src.notify import notify
         await notify(subject, text, kind="alert")
     except Exception as e:
-        print(f"[agent] failed to send MCP alert: {e}")
+        logger.error("failed to send MCP alert: %s", e)
 
 
 def _token_expiring(token: str, within_days: float = 3.0) -> bool:
@@ -233,7 +233,7 @@ async def load_mcp_tools() -> list:
         if refreshed:
             try:
                 tools = await _connect(refreshed)
-                print(f"[agent] MCP loaded after token refresh ({len(tools)} tools)")
+                logger.info("MCP loaded after token refresh (%d tools)", len(tools))
                 return tools
             except Exception as e:
                 auth_err = e
@@ -244,7 +244,7 @@ async def load_mcp_tools() -> list:
             "长桥工具（行情/账户/交易）全部不可用，已降级到 yfinance 延迟数据。\n\n"
             "处理：到长桥 Connect 页面重新生成授权码，发给 Agent 重新兑换。",
         )
-        print(f"[agent] Longbridge MCP auth dead: {auth_err}")
+        logger.error("Longbridge MCP auth dead: %s", auth_err)
         return []
     except Exception as first_err:
         await _mcp_alert(
@@ -254,10 +254,10 @@ async def load_mcp_tools() -> list:
             "当前会话没有长桥工具（行情/账户/交易全部不可用），"
             "已降级到内置 yfinance 工具。行情为延迟数据，交易功能停用。",
         )
-        print(f"[agent] Longbridge MCP load failed: {first_err}")
+        logger.error("Longbridge MCP load failed: %s", first_err)
         return []
 
-    print(f"[agent] Loaded {len(tools)} tools from Longbridge MCP (auth OK)")
+    logger.info("loaded %d tools from Longbridge MCP (auth OK)", len(tools))
     return tools
 
 
@@ -347,7 +347,7 @@ def create_scheduled_agent(mcp_tools: Optional[list] = None):
     if mcp_tools:
         kept = [t for t in mcp_tools if t.name not in MUTATING_MCP_TOOLS]
         dropped = len(mcp_tools) - len(kept)
-        print(f"[scheduler] agent tools: {len(kept)} MCP (dropped {dropped} mutating)")
+        logger.info("scheduled agent tools: %d MCP (dropped %d mutating)", len(kept), dropped)
         tools.extend(kept)
 
     return create_react_agent(model=llm, tools=tools, prompt=SCHEDULED_PROMPT)

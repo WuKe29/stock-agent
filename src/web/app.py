@@ -15,6 +15,11 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from src.logging_setup import configure as configure_logging
+
+# Before any other src import, so nothing logs into the void on the way up.
+configure_logging()
+
 from src.tools.market_data import _normalize_symbol
 from src.tools.symbols import search_symbols
 
@@ -626,7 +631,9 @@ def main():
     port = int(os.getenv("PORT", "8000"))
     host = os.getenv("HOST", "127.0.0.1")  # Docker sets HOST=0.0.0.0
     if host != "127.0.0.1" and not ACCESS_PASSWORD:
-        print("!! 警告：应用绑定到非本机地址但未设置 ACCESS_PASSWORD，任何人都能访问并交易 !!")
+        logger.critical(
+            "bound to %s with no ACCESS_PASSWORD — anyone who can reach this "
+            "port can browse the dashboard and place trades", host)
     uvicorn.run(app, host=host, port=port)
 
 

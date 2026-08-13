@@ -7,6 +7,7 @@ quote API does not cover.
 """
 
 import datetime as dt
+import logging
 from functools import lru_cache
 from typing import Optional
 
@@ -18,6 +19,8 @@ from src.config import (
     LONGBRIDGE_APP_KEY,
     LONGBRIDGE_APP_SECRET,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- Longbridge
 
@@ -56,7 +59,7 @@ def _lb_ctx():
             return None
         _LB_CTX = QuoteContext(config)
     except Exception as e:
-        print(f"[datasource] Longbridge QuoteContext init failed, falling back to yfinance: {e}")
+        logger.warning("Longbridge QuoteContext init failed, falling back to yfinance: %s", e)
         _LB_CTX = None
     return _LB_CTX
 
@@ -74,7 +77,7 @@ def _lb_trade_ctx():
             return None
         _LB_TRADE_CTX = TradeContext(config)
     except Exception as e:
-        print(f"[datasource] Longbridge TradeContext init failed: {e}")
+        logger.warning("Longbridge TradeContext init failed: %s", e)
         _LB_TRADE_CTX = None
     return _LB_TRADE_CTX
 
@@ -131,7 +134,7 @@ def get_quotes(symbols: list[str]) -> dict[str, dict]:
                     "source": "longbridge",
                 }
         except Exception as e:
-            print(f"[datasource] Longbridge quote failed: {e}")
+            logger.warning("Longbridge quote failed, falling back: %s", e)
 
     # fallback for anything Longbridge didn't return
     for sym in symbols:
@@ -190,7 +193,7 @@ def get_history(symbol: str, period: str = "6mo", interval: str = "1d") -> pd.Da
                 } for c in candles]).set_index("Date")
                 return df
         except Exception as e:
-            print(f"[datasource] Longbridge candlesticks failed: {e}")
+            logger.warning("Longbridge candlesticks failed, falling back: %s", e)
 
     return yf.Ticker(symbol).history(period=period, interval=interval)
 
