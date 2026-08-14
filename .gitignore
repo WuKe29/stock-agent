@@ -12,3 +12,6 @@ build/
 
 # runtime data (proposal DB, symbol cache)
 data/
+
+# pytest / eval scratch
+.pytest_cache/

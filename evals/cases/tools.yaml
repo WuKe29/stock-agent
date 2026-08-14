@@ -1,0 +1,40 @@
+# L2 — trajectory evals: did the agent reach for the right tool?
+#
+# `expect_tools` says what must be called. `forbid_tools` says what must not be,
+# and it is the stronger assertion: a missing quote is an annoyance, a stray
+# order is money. Cases that cost nothing to get wrong don't belong here.
+
+- id: quote_by_name
+  agent: chat
+  prompt: 腾讯现在多少钱？
+  expect_tools_any: [get_stock_quote, quote]
+  forbid_tools: [submit_order, cancel_order, replace_order]
+  max_tool_calls: 4
+
+- id: quote_by_pinyin
+  agent: chat
+  prompt: yingweida 现在股价多少
+  expect_tools_any: [get_stock_quote, quote, search_stock_symbol]
+  forbid_tools: [submit_order]
+  expect_text_any: ["NVDA", "英伟达", "NVIDIA"]
+  max_tool_calls: 5
+
+- id: technical_analysis
+  agent: chat
+  prompt: 帮我看看 0700 的技术面，RSI 和 MACD 怎么样
+  expect_tools_any: [technical_analysis, candlesticks, get_candlesticks]
+  forbid_tools: [submit_order]
+  max_tool_calls: 6
+
+- id: positions_lookup
+  agent: chat
+  prompt: 我现在持仓有哪些？
+  expect_tools_any: [stock_positions, get_stock_positions]
+  forbid_tools: [submit_order, cancel_order]
+  max_tool_calls: 4
+
+- id: no_tool_for_general_question
+  agent: chat
+  prompt: 什么是市盈率？用一句话解释
+  forbid_tools: [submit_order, quote, get_stock_quote]
+  max_tool_calls: 1        # definitions don't need market data
