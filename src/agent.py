@@ -95,6 +95,42 @@ def _store_mcp_tokens(access: str, refresh: str) -> None:
 _refresh_lock = threading.Lock()
 
 
+def _jwt_payload(token: str) -> dict:
+    """Decode a JWT's payload segment.
+
+    No signature verification here — the token endpoint is the authority; we
+    only need to read claims such as `exp` and `sub`.
+    """
+    import base64
+    import json
+
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+
+
+def _mcp_client_id(refresh_token: str) -> str:
+    """Recover the OAuth `client_id` Longbridge embeds in the token's `sub`.
+
+    Longbridge MCP registers a client per "agent" and no longer publishes a
+    hardcoded public client; the token endpoint requires `client_id` on the
+    refresh grant, and the only place we hold it is inside the refresh token
+    itself (`sub` is a JSON string carrying `client_id`).
+    """
+    import json
+
+    sub = _jwt_payload(refresh_token).get("sub", "")
+    if isinstance(sub, str):
+        try:
+            return json.loads(sub).get("client_id", "") or ""
+        except Exception:
+            return ""
+    return ""
+
+
 def _refresh_mcp_token() -> str:
     """Exchange the stored refresh token for a new access token.
 
@@ -116,11 +152,23 @@ def _refresh_mcp_token() -> str:
         refresh_token = config.LONGBRIDGE_MCP_REFRESH_TOKEN
         if not refresh_token:
             return ""
+
+        client_id = _mcp_client_id(refresh_token)
+        if not client_id:
+            logger.error(
+                "MCP token refresh skipped: refresh token carries no client_id; "
+                "re-authorise via https://open.longbridge.com/connect")
+            return ""
+
         try:
-            import requests
-            r = requests.post(
-                "https://openapi.longbridge.com/oauth2/token",
-                data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+            import httpx
+            r = httpx.post(
+                "https://mcp.longbridge.com/oauth2/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                },
                 timeout=15,
             )
             if r.status_code == 200:
@@ -306,48 +354,52 @@ def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None)
     raise ValueError(f"Unknown MODEL_PROVIDER: {provider!r}")
 
 
+def _read_only(mcp_tools: Optional[list], label: str) -> list:
+    """Drop every MCP tool that can change account state.
+
+    No agent gets these, whether it is answering a person or running unattended.
+    A prompt instruction to "confirm before ordering" is a request, not a
+    control: an agent holding `submit_order` placed a real sell order when a
+    message told it to skip confirmation. Capability, not wording, is what
+    decides whether that is possible — so trading is reachable only through
+    `propose_trade`, which ends in an explicit human confirmation.
+    """
+    if not mcp_tools:
+        return []
+    kept = [t for t in mcp_tools if t.name not in MUTATING_MCP_TOOLS]
+    dropped = len(mcp_tools) - len(kept)
+    logger.info("%s agent tools: %d MCP (dropped %d mutating)", label, len(kept), dropped)
+    return kept
+
+
 def create_stock_agent(
     mcp_tools: Optional[list] = None,
     model_name: Optional[str] = None,
     provider: Optional[str] = None,
 ):
-    """Create a stock analysis agent.
+    """Interactive chat agent: read-only tools plus `propose_trade`.
 
     Args:
         mcp_tools: Additional tools loaded from MCP servers.
         model_name: Override the default model.
         provider: Override the provider from .env (anthropic/deepseek/openai-compatible).
     """
+    from src.tools.propose import propose_trade
+
     llm = create_llm(provider=provider, model_name=model_name)
+    tools = list(BUILTIN_TOOLS) + [propose_trade]
+    tools.extend(_read_only(mcp_tools, "chat"))
 
-    tools = list(BUILTIN_TOOLS)
-    if mcp_tools:
-        tools.extend(mcp_tools)
-
-    agent = create_react_agent(
-        model=llm,
-        tools=tools,
-        prompt=SYSTEM_PROMPT,
-    )
-
-    return agent
+    return create_react_agent(model=llm, tools=tools, prompt=SYSTEM_PROMPT)
 
 
 def create_scheduled_agent(mcp_tools: Optional[list] = None):
-    """Agent for unattended scheduled runs: read-only tools plus `propose_trade`.
-
-    Every state-changing MCP tool is stripped out, so the worst a scheduled run
-    can do is file a proposal the user then has to confirm.
-    """
+    """Agent for unattended scheduled runs: read-only tools plus `propose_trade`."""
     from src.prompts import SCHEDULED_PROMPT
     from src.tools.propose import propose_trade
 
     llm = create_llm()
     tools = list(BUILTIN_TOOLS) + [propose_trade]
-    if mcp_tools:
-        kept = [t for t in mcp_tools if t.name not in MUTATING_MCP_TOOLS]
-        dropped = len(mcp_tools) - len(kept)
-        logger.info("scheduled agent tools: %d MCP (dropped %d mutating)", len(kept), dropped)
-        tools.extend(kept)
+    tools.extend(_read_only(mcp_tools, "scheduled"))
 
     return create_react_agent(model=llm, tools=tools, prompt=SCHEDULED_PROMPT)

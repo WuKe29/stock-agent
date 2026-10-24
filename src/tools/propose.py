@@ -93,9 +93,10 @@ def propose_trade(
 ) -> str:
     """Propose a trade for the user to confirm. Does NOT place the order.
 
-    Use this during scheduled analysis when you judge that a position should be
-    opened, added to, trimmed, or closed. The user receives the proposal and
-    decides; only then is anything executed.
+    Use this whenever you judge that a position should be opened, added to,
+    trimmed, or closed — in a scheduled run or in a chat. The proposal is
+    recorded and waits for the user; only their explicit confirmation reaches
+    the broker. You cannot place, amend, or cancel orders yourself.
 
     Args:
         symbol: Stock code, e.g. '0700' / '0700.HK' / 'AAPL'.
@@ -106,11 +107,10 @@ def propose_trade(
         order_type: 'LO' (limit, default) or 'MO' (market).
         price: Limit price; required for LO. Defaults to last traded price.
     """
+    # Chat runs have no collecting box; the proposal still gets recorded, it
+    # just is not gathered for scheduled-delivery afterwards.
     box = _run.get()
-    if box is None:
-        return json.dumps({
-            "error": "propose_trade is only available during a scheduled run"
-        }, ensure_ascii=False)
+    session = box["session"] if box is not None else "chat"
 
     from src.datasource import get_info, get_quote
     from src.tools.market_data import _normalize_symbol
@@ -161,7 +161,7 @@ def propose_trade(
                           ensure_ascii=False)
 
     p = proposals.create(
-        session=box["session"],
+        session=session,
         symbol=sym,
         name=info.get("shortName", sym),
         side=side,
@@ -173,7 +173,13 @@ def propose_trade(
         conviction=conviction,
         snapshot=_snapshot(sym, quote),
     )
-    box["items"].append(p)
+    if box is not None:
+        box["items"].append(p)
+
+    import os
+
+    base = (os.getenv("PUBLIC_BASE_URL", "")
+            or f"http://127.0.0.1:{os.getenv('PORT', '8000')}").rstrip("/")
 
     return json.dumps({
         "recorded": True,
@@ -183,5 +189,9 @@ def propose_trade(
         "quantity": quantity,
         "price": price,
         "notional": round(notional, 2),
-        "note": "Awaiting the user's confirmation — nothing has been executed.",
+        "confirm_url": f"{base}/confirm/{p['token']}",
+        "note": (
+            "Awaiting the user's confirmation — nothing has been executed. "
+            "Only an explicit confirm reaches the broker."
+        ),
     }, ensure_ascii=False)

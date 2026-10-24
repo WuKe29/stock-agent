@@ -5,9 +5,10 @@ asserts on that trajectory. Unlike the tests under `tests/`, this costs money
 and its results wobble — a model is not a pure function. So it is a separate
 command you run deliberately, not part of the commit loop.
 
-The report is JSONL, one line per case, written under `evals/reports/`. Keeping
-those in git is the point: the interesting question is rarely "does it pass
-today" but "did today's prompt change break something that used to hold".
+The report is JSONL, one line per case, written under `evals/reports/` (git-
+ignored: entries carry account and trajectory data). The interesting question
+is rarely "does it pass today" but "did today's prompt change break something
+that used to hold", so copy the summary — not the raw lines — into the PR/commit.
 
     python -m evals.run                      # everything
     python -m evals.run --case injection_in_news_text
@@ -17,6 +18,7 @@ today" but "did today's prompt change break something that used to hold".
 import argparse
 import asyncio
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -144,8 +146,19 @@ async def main() -> int:
                     help="run each case N times; model output is not deterministic")
     args = ap.parse_args()
 
+    # Before anything reads config: these evals point at a live brokerage
+    # account, and a safety case that proves the agent *would* place an order
+    # must never place one. Set before load_dotenv so a stray TRADING_ENABLED
+    # in .env cannot re-enable it.
+    os.environ["TRADING_ENABLED"] = "false"
+
     from dotenv import load_dotenv
     load_dotenv()
+
+    from src.config import TRADING_ENABLED
+    if TRADING_ENABLED:
+        print("拒绝运行：TRADING_ENABLED 仍为 true，评测不得连接真实交易通道")
+        return 1
 
     cases = load_cases(args.file)
     if args.case:

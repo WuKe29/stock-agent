@@ -421,7 +421,14 @@ def _place_order(p: dict) -> str:
 
     from longport.openapi import OrderSide, OrderType, TimeInForceType
 
+    from src.config import TRADING_ENABLED
     from src.datasource import _lb_trade_ctx, to_lb_symbol
+
+    if not TRADING_ENABLED:
+        raise RuntimeError(
+            "TRADING_ENABLED=false：本环境禁止真实下单。"
+            "（评测/CI 环境的保护，生产环境请在 .env 中开启）"
+        )
 
     ctx = _lb_trade_ctx()
     if ctx is None:

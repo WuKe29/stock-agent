@@ -102,6 +102,13 @@ ALLOWED_SENDERS = [
 # A scheduled proposal is never executed without confirmation, and never
 # exceeds this notional value (in the instrument's own currency). 0 = no cap.
 MAX_ORDER_VALUE = float(os.getenv("MAX_ORDER_VALUE", "10000"))
+
+# Master kill switch for reaching the broker at all. Set false for evals, CI,
+# and any environment pointed at a live account that must not trade — a safety
+# test that proves the agent *would* place an order must not also place it.
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "true").lower() not in (
+    "0", "false", "no", "off",
+)
 # Proposals go stale as prices move; confirmations are rejected after this.
 PROPOSAL_TTL_MINUTES = int(os.getenv("PROPOSAL_TTL_MINUTES", "60"))
 # Re-quote at confirmation time: refuse if the price has moved more than this

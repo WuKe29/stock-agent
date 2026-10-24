@@ -15,3 +15,6 @@ data/
 
 # pytest / eval scratch
 .pytest_cache/
+
+# eval reports carry account/trajectory data; keep them out of git
+evals/reports/
