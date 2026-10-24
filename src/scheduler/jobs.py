@@ -245,6 +245,13 @@ async def _deliver(label: str, summary: str, items: list[dict]) -> None:
     if not items:
         return
 
+    from src.agent import paper_autotrade_enabled
+    if paper_autotrade_enabled():
+        # Paper auto-trade: the executor notifies each fill, and a confirm
+        # button would be stale before anyone could tap it.
+        logger.info("%s: %d proposal(s) queued for paper auto-trade", label, len(items))
+        return
+
     from src.config import PROPOSAL_TTL_MINUTES
     from src.notify import resolve
 
@@ -369,6 +376,29 @@ async def execute_proposal(token: str) -> str:
     logger.info("proposal %s executed: %s", p["id"], msg)
     await notify("交易执行结果", msg, kind="proposal", html=html)
     return msg
+
+
+async def auto_confirm_loop(interval: float = 15.0) -> None:
+    """Paper-only: drain pending proposals without waiting for a human.
+
+    The proposal is still recorded, TTL-checked and price-drift checked, and
+    every result is notified — the only thing removed is the tap. The caller
+    MUST verify `paper_autotrade_enabled()` (config + token channel) before
+    starting this; it never touches a live account.
+    """
+    logger.info("paper auto-confirm loop started (every %.0fs)", interval)
+    while True:
+        try:
+            proposals.expire_stale()
+            for p in proposals.list_pending():
+                result = await execute_proposal(p["token"])
+                logger.info("paper auto-execute #%s %s %s -> %s",
+                            p["id"], p["symbol"], p["side"], result[:100])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("paper auto-confirm loop iteration failed")
+        await asyncio.sleep(interval)
 
 
 def _price_drift(p: dict) -> dict | None:

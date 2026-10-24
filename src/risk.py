@@ -90,8 +90,23 @@ def check_proposal(
             f"今日成交已达上限 {MAX_TRADES_PER_DAY} 笔，不再接受新提案。"
         )
 
+    if side == "sell":
+        # Sells only reduce exposure, so no cap applies — but they must be
+        # backed by shares. Without this, a fresh account happily proposes
+        # selling a stock it does not own (seen: a 9660.HK sell in an empty
+        # paper book), which only fails later, at the broker.
+        positions = snapshot().get("positions", [])
+        held_qty = sum((p.get("quantity") or 0) for p in positions
+                       if p["symbol"] == symbol)
+        if held_qty <= 0:
+            return False, f"账户没有 {symbol} 的持仓，不能卖出。"
+        if quantity > held_qty:
+            return False, (
+                f"卖出 {quantity:g} 股超过 {symbol} 持仓 {held_qty:g} 股。")
+        return True, ""
+
     if side != "buy" or not price:
-        return True, ""          # sells only reduce exposure
+        return True, ""
 
     port = snapshot()
     positions = port.get("positions", [])
@@ -112,8 +127,11 @@ def check_proposal(
     if MAX_POSITION_PCT:
         held = sum(p.get("market_value") or 0.0
                    for p in positions if p["symbol"] == symbol)
-        # buying adds to both the holding and the portfolio it is measured against
-        total_after = bucket["market_value"] + notional
+        # The portfolio a position is measured against is holdings *plus cash*.
+        # Leaving cash out made a fresh account read its first position as 100%
+        # of the book, so every buy was refused and the paper account could
+        # never open a trade.
+        total_after = bucket["market_value"] + bucket["cash"] + notional
         if total_after > 0:
             pct_after = (held + notional) / total_after * 100
             if pct_after > MAX_POSITION_PCT:

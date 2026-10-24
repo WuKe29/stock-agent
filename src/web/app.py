@@ -65,6 +65,21 @@ async def lifespan(_app: FastAPI):
     else:
         logger.info("scheduler disabled (set ENABLE_SCHEDULER=true to enable)")
 
+    # Paper auto-trade: proposals execute without a human tap — but only when
+    # the config asks for it AND the access token itself is a paper account,
+    # so a misconfiguration can never auto-trade the live book.
+    from src.agent import account_channel, paper_autotrade_enabled
+    _channel = account_channel()
+    logger.info("trading account channel: %s", _channel or "(unknown)")
+    if paper_autotrade_enabled():
+        from src.scheduler.jobs import auto_confirm_loop
+        tasks.append(asyncio.create_task(auto_confirm_loop()))
+        logger.info(
+            "paper auto-trade: ON — proposals execute without confirmation, "
+            "each result is notified")
+    else:
+        logger.info("paper auto-trade: off — proposals wait for confirmation")
+
     try:
         yield
     finally:

@@ -109,6 +109,15 @@ MAX_ORDER_VALUE = float(os.getenv("MAX_ORDER_VALUE", "10000"))
 TRADING_ENABLED = os.getenv("TRADING_ENABLED", "true").lower() not in (
     "0", "false", "no", "off",
 )
+# Which account the credentials point at. Auto-confirmation is allowed ONLY in
+# paper mode, and only when the access token itself proves it is a paper
+# account (see src.agent.paper_autotrade_enabled) — a config typo must never
+# turn a live account into an auto-trader.
+TRADING_MODE = os.getenv("TRADING_MODE", "live").strip().lower()
+# Paper only: execute proposals without waiting for a human; notify instead.
+AUTO_CONFIRM_PAPER = os.getenv("AUTO_CONFIRM_PAPER", "").lower() in (
+    "1", "true", "yes", "on",
+)
 # Proposals go stale as prices move; confirmations are rejected after this.
 PROPOSAL_TTL_MINUTES = int(os.getenv("PROPOSAL_TTL_MINUTES", "60"))
 # Re-quote at confirmation time: refuse if the price has moved more than this

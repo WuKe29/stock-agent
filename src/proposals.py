@@ -196,6 +196,21 @@ def find_pending(symbol: str, side: str) -> Optional[dict]:
     return dict(r) if r else None
 
 
+def list_pending(limit: int = 20) -> list[dict]:
+    """Every unexpired pending proposal, oldest first.
+
+    The paper auto-trader drains this; oldest first so an older decision is
+    not starved by newer ones.
+    """
+    init_db()
+    now = datetime.now(timezone.utc).isoformat()
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM proposals WHERE status = ? AND expires_at > ? "
+            "ORDER BY id LIMIT ?", (PENDING, now, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
 def recent_decisions(days: int = 7, limit: int = 25) -> list[dict]:
     """Recently decided proposals, so a run can see how the user responded."""
     init_db()

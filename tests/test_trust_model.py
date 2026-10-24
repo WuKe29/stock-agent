@@ -9,6 +9,7 @@ one path that replaces it (`propose_trade` → human confirm).
 import json
 
 from src import proposals
+from tests.conftest import position
 
 
 def test_mutating_tools_are_never_given_to_agents():
@@ -36,11 +37,14 @@ def _stub_market(monkeypatch, propose):
     monkeypatch.setattr(propose, "_snapshot", lambda sym, q: {"price": 10.0})
 
 
-def test_propose_trade_works_in_chat_without_a_scheduled_run(monkeypatch):
+def test_propose_trade_works_in_chat_without_a_scheduled_run(monkeypatch, portfolio):
     """Chat has no collecting() box; it must still record a confirmable proposal."""
     from src.tools import propose
 
     _stub_market(monkeypatch, propose)
+    # A sell needs a holding; the position cap/backing check reads it.
+    portfolio(positions=[position("0700.HK", quantity=100, price=10.0)],
+              cash={"HKD": 10_000})
 
     out = json.loads(propose.propose_trade.invoke({
         "symbol": "0700", "side": "sell", "quantity": 100,
@@ -54,10 +58,12 @@ def test_propose_trade_works_in_chat_without_a_scheduled_run(monkeypatch):
     assert latest["status"] == "pending"
 
 
-def test_propose_trade_in_scheduled_run_is_collected(monkeypatch):
+def test_propose_trade_in_scheduled_run_is_collected(monkeypatch, portfolio):
     from src.tools import propose
 
     _stub_market(monkeypatch, propose)
+    portfolio(positions=[position("0700.HK", quantity=100, price=10.0)],
+              cash={"HKD": 10_000})
 
     with propose.collecting("HK:close") as box:
         out = json.loads(propose.propose_trade.invoke({

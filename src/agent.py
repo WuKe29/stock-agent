@@ -131,6 +131,30 @@ def _mcp_client_id(refresh_token: str) -> str:
     return ""
 
 
+def account_channel() -> str:
+    """The account channel the SDK access token is bound to.
+
+    'lb_papertrading' is a paper account; anything else (e.g. 'lb') is the live
+    brokerage. Read from the token itself so a config typo cannot make a live
+    account look like paper.
+    """
+    from src import config
+
+    claims = _jwt_payload(config.LONGBRIDGE_ACCESS_TOKEN or "")
+    return str(claims.get("ac") or "")
+
+
+def paper_autotrade_enabled() -> bool:
+    """True only when config asks for it AND the token really is a paper account."""
+    from src import config
+
+    return (
+        config.TRADING_MODE == "paper"
+        and config.AUTO_CONFIRM_PAPER
+        and account_channel() == "lb_papertrading"
+    )
+
+
 def _refresh_mcp_token() -> str:
     """Exchange the stored refresh token for a new access token.
 
