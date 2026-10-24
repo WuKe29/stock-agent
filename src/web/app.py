@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+import time
 from typing import Optional
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,6 +36,14 @@ logger = logging.getLogger(__name__)
 async def lifespan(_app: FastAPI):
     """Start the scheduler and Telegram listener alongside the web server."""
     from src.config import ENABLE_SCHEDULER, NOTIFY_CHANNELS
+
+    from src import observability
+    _tracing = observability.tracing_status()
+    logger.info(
+        "LangSmith tracing: %s",
+        f"on (project={_tracing['project'] or 'default'})"
+        if _tracing["configured"]
+        else "off (set LANGSMITH_TRACING=true + LANGSMITH_API_KEY to enable)")
 
     sched = None
     tasks = []
@@ -442,6 +451,18 @@ async def _get_agent():
     return _agent
 
 
+def _record_chat_failure(started: float, error: Exception) -> None:
+    """Observability for a crashed chat run; never mask the real error."""
+    try:
+        from src import observability
+        from src.config import MODEL_NAME
+        observability.record_run(
+            source="chat", model=MODEL_NAME or "default", ok=False,
+            latency_ms=int((time.monotonic() - started) * 1000), error=str(error))
+    except Exception:
+        logger.warning("chat failure observability record failed", exc_info=True)
+
+
 def _nd(obj) -> str:
     return json.dumps(obj, ensure_ascii=False) + "\n"
 
@@ -488,7 +509,8 @@ async def api_chat(payload: dict = Body(...)):
         conversations.add_message(conversation_id, "user", message)
         history = conversations.context(conversation_id)
         parts = []
-        tin = tout = 0
+        tin = tout = tool_calls = 0
+        started = time.monotonic()
         try:
             async for chunk, meta in agent.astream(
                 {"messages": history}, stream_mode="messages"
@@ -502,6 +524,7 @@ async def api_chat(payload: dict = Body(...)):
                     tout += um.get("output_tokens") or 0
                 for tc in getattr(chunk, "tool_call_chunks", None) or []:
                     if tc.get("name"):
+                        tool_calls += 1
                         yield _nd({"type": "tool", "name": tc["name"]})
                 text = _chunk_text(getattr(chunk, "content", ""))
                 if text and meta.get("langgraph_node") != "tools":
@@ -509,11 +532,17 @@ async def api_chat(payload: dict = Body(...)):
                     yield _nd({"type": "token", "text": text})
 
             conversations.add_message(conversation_id, "assistant", "".join(parts))
-            from src import usage
+            from src import observability, usage
             from src.config import MODEL_NAME
-            usage.record("chat", MODEL_NAME or "default", tin, tout)
+            model_name = MODEL_NAME or "default"
+            usage.record("chat", model_name, tin, tout)
+            observability.record_run(
+                source="chat", model=model_name, ok=True,
+                latency_ms=int((time.monotonic() - started) * 1000),
+                input_tokens=tin, output_tokens=tout, tool_calls=tool_calls)
             yield _nd({"type": "done"})
         except Exception as e:
+            _record_chat_failure(started, e)
             logger.exception("chat failed in conversation %s", conversation_id)
             # Roll the failed turn back so the stored history only ever holds
             # question/answer pairs.
@@ -639,6 +668,20 @@ def api_usage(days: int = Query(7, ge=1, le=90)):
     """LLM token/cost accounting, grouped by day and by source."""
     from src import usage
     return usage.summary(days)
+
+
+@app.get("/api/observability")
+def api_observability(
+    days: int = Query(7, ge=1, le=90),
+    limit: int = Query(20, ge=1, le=200),
+):
+    """Per-run observability: latency, tool calls, success rate, tracing state."""
+    from src import observability
+    return {
+        "tracing": observability.tracing_status(),
+        "summary": observability.runs_summary(days),
+        "recent": observability.recent_runs(limit),
+    }
 
 
 @app.get("/api/proposals")

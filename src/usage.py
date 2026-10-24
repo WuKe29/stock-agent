@@ -71,6 +71,16 @@ def _cost(tin: int, tout: int) -> float | None:
     return tin / 1e6 * PRICE_IN + tout / 1e6 * PRICE_OUT
 
 
+def priced() -> bool:
+    """Whether per-million prices are configured (cost is otherwise unknown)."""
+    return bool(PRICE_IN or PRICE_OUT)
+
+
+def cost_of(tin: int, tout: int) -> float | None:
+    """Cost for a token count, or None when no prices are configured."""
+    return _cost(tin, tout)
+
+
 def summary(days: int = 7) -> dict:
     """Daily and per-source totals for the last N days."""
     since = time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))

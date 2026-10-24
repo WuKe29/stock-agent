@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -95,18 +96,28 @@ async def run_session(market: str, phase: str) -> None:
         f"确有必要操作时用 propose_trade 提交提案，没有就明确说明无操作建议。"
     )
 
+    started = time.monotonic()
     try:
         agent = await get_agent()
         with collecting(f"{market}:{phase}") as box:
             result = await agent.ainvoke({"messages": [{"role": "user", "content": prompt}]})
             items = list(box["items"])
         summary = _last_text(result)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
 
-        from src import usage
+        from src import observability, usage
         from src.config import MODEL_NAME
+        model_name = MODEL_NAME or "default"
         tin, tout = usage.usage_from_messages(result.get("messages"))
-        usage.record(f"{market}:{phase}", MODEL_NAME or "default", tin, tout)
+        usage.record(f"{market}:{phase}", model_name, tin, tout)
+        observability.record_run(
+            source=f"{market}:{phase}", model=model_name, ok=True,
+            latency_ms=elapsed_ms, input_tokens=tin, output_tokens=tout,
+            tool_calls=_count_tool_calls(result.get("messages")),
+            proposals=len(items),
+        )
     except Exception as e:
+        _record_failed_run(f"{market}:{phase}", started, e)
         logger.exception("%s: analysis failed", label)
         # The floor must hold even when the model run dies.
         forced = _apply_forced(f"{market}:{phase}", port.get("positions", []))
@@ -171,6 +182,23 @@ def _decision_history() -> str:
             f"→ {_STATUS_ZH.get(r['status'], r['status'])}"
         )
     return "\n".join(lines) + "\n\n"
+
+
+def _count_tool_calls(messages) -> int:
+    """How many tool calls one run made (for the observability ledger)."""
+    return sum(len(getattr(m, "tool_calls", None) or []) for m in (messages or []))
+
+
+def _record_failed_run(source: str, started: float, error: Exception) -> None:
+    """Log a crashed run without ever masking the original failure."""
+    try:
+        from src import observability
+        from src.config import MODEL_NAME
+        observability.record_run(
+            source=source, model=MODEL_NAME or "default", ok=False,
+            latency_ms=int((time.monotonic() - started) * 1000), error=str(error))
+    except Exception:
+        logger.warning("failed-run observability record failed", exc_info=True)
 
 
 def _last_text(result) -> str:
