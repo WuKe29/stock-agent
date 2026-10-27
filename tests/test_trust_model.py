@@ -28,6 +28,19 @@ def test_mutating_tools_are_never_given_to_agents():
     assert not (kept & MUTATING_MCP_TOOLS)
     assert "submit_order" in MUTATING_MCP_TOOLS
 
+def test_known_order_placing_tools_are_denied():
+    """The deny-list is the trust boundary; a missed name is a live order path."""
+    from src.agent import MUTATING_MCP_TOOLS
+
+    for name in (
+        "submit_order", "cancel_order", "replace_order", "submit_multileg_order",
+        "fund_submit_order", "fund_cancel_order",
+        "grid_submit", "grid_cancel", "grid_replace", "grid_restart", "grid_suspend",
+        "dca_create", "dca_pause", "dca_stop", "alert_add", "quant_run",
+    ):
+        assert name in MUTATING_MCP_TOOLS, f"{name} must be denied"
+
+
 
 def _stub_market(monkeypatch, propose):
     monkeypatch.setattr("src.datasource.get_quote",

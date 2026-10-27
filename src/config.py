@@ -126,6 +126,21 @@ MAX_PRICE_DRIFT_PCT = float(os.getenv("MAX_PRICE_DRIFT_PCT", "2.0"))
 # Seconds after submitting before checking whether the order actually filled.
 FILL_CHECK_DELAY = int(os.getenv("FILL_CHECK_DELAY", "90"))
 
+# ---------------------------------------------------------------- agent design
+# Multi-agent pipeline: code scans, three specialists analyse in parallel, a
+# supervisor commits to a JSON decision, then code files the proposals.
+MULTI_AGENT_ENABLED = os.getenv("MULTI_AGENT_ENABLED", "").lower() in (
+    "1", "true", "yes", "on",
+)
+# How many instruments the scan hands to the specialists (bounds cost/latency).
+MULTI_AGENT_MAX_CANDIDATES = int(os.getenv("MULTI_AGENT_MAX_CANDIDATES", "3"))
+# Per-role model overrides. Empty falls back to MODEL_NAME. Analysts can run on
+# a cheap model; the supervisor commits money and should use the stronger one.
+MODEL_ANALYST = os.getenv("MODEL_ANALYST", "")
+MODEL_SUPERVISOR = os.getenv("MODEL_SUPERVISOR", "")
+# Per-call timeout (seconds) for a specialist or supervisor run.
+MULTI_AGENT_TIMEOUT = int(os.getenv("MULTI_AGENT_TIMEOUT", "180"))
+
 DATA_DIR = os.getenv("DATA_DIR", "data")
 
 HK_SUFFIX = ".HK"

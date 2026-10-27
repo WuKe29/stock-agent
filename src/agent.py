@@ -46,13 +46,24 @@ BUILTIN_TOOLS = [
 # MCP tools that change account or account-adjacent state. A scheduled run is
 # unattended, so it gets none of these — it proposes, the user disposes.
 MUTATING_MCP_TOOLS = frozenset({
-    "submit_order", "cancel_order", "replace_order",
+    # stock / option orders
+    "submit_order", "cancel_order", "replace_order", "submit_multileg_order",
+    # fund orders (these place trades too — a 2026 incident audit found them
+    # sitting in the "read-only" set because the list only knew stock orders)
+    "fund_submit_order", "fund_cancel_order",
+    # grid strategies trade on the user's behalf once submitted
+    "grid_submit", "grid_cancel", "grid_replace", "grid_restart", "grid_suspend",
+    # recurring investments
     "dca_create", "dca_update", "dca_pause", "dca_resume", "dca_stop",
+    # alerts
     "alert_add", "alert_delete", "alert_enable", "alert_disable",
+    # watchlist / sharelist / community
     "create_watchlist_group", "update_watchlist_group", "delete_watchlist_group",
     "sharelist_create", "sharelist_delete", "sharelist_add",
     "sharelist_remove", "sharelist_sort",
     "topic_create", "topic_create_reply",
+    # a "run" is opaque and may place orders
+    "quant_run",
 })
 
 
@@ -378,6 +389,18 @@ def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None)
     raise ValueError(f"Unknown MODEL_PROVIDER: {provider!r}")
 
 
+# A deny-list is only as good as its coverage, and the MCP server grows new
+# order-placing tools without warning. This verb check is the backstop: if a
+# kept tool looks like it mutates, it is a bug in MUTATING_MCP_TOOLS and gets
+# logged loudly rather than silently handed to an agent.
+_MUTATING_VERBS = (
+    "submit", "cancel", "replace", "create", "delete", "update", "pause",
+    "resume", "stop", "restart", "suspend", "enable", "disable", "add",
+    "remove", "sort", "run", "transfer", "close",
+    # note: not "withdraw" — "withdrawals" is a read-only history tool
+)
+
+
 def _read_only(mcp_tools: Optional[list], label: str) -> list:
     """Drop every MCP tool that can change account state.
 
@@ -392,6 +415,12 @@ def _read_only(mcp_tools: Optional[list], label: str) -> list:
         return []
     kept = [t for t in mcp_tools if t.name not in MUTATING_MCP_TOOLS]
     dropped = len(mcp_tools) - len(kept)
+    suspicious = [t.name for t in kept
+                  if any(v in t.name.lower() for v in _MUTATING_VERBS)]
+    if suspicious:
+        logger.warning(
+            "%s agent kept possibly-mutating tools — add them to "
+            "MUTATING_MCP_TOOLS: %s", label, suspicious)
     logger.info("%s agent tools: %d MCP (dropped %d mutating)", label, len(kept), dropped)
     return kept
 

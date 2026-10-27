@@ -98,22 +98,33 @@ async def run_session(market: str, phase: str) -> None:
 
     started = time.monotonic()
     try:
-        agent = await get_agent()
-        with collecting(f"{market}:{phase}") as box:
-            result = await agent.ainvoke({"messages": [{"role": "user", "content": prompt}]})
-            items = list(box["items"])
-        summary = _last_text(result)
-        elapsed_ms = int((time.monotonic() - started) * 1000)
+        from src import usage
+        from src.config import MODEL_NAME, MULTI_AGENT_ENABLED
 
-        from src import observability, usage
-        from src.config import MODEL_NAME
-        model_name = MODEL_NAME or "default"
-        tin, tout = usage.usage_from_messages(result.get("messages"))
+        if MULTI_AGENT_ENABLED:
+            # scan (code) -> 3 parallel specialists -> supervisor -> file proposals
+            from src.agents.pipeline import run_multi_agent_session
+            summary, items, tin, tout = await run_multi_agent_session(
+                market, phase, port, balances)
+            tool_calls = 0
+            model_name = "multi-agent"
+        else:
+            agent = await get_agent()
+            with collecting(f"{market}:{phase}") as box:
+                result = await agent.ainvoke({"messages": [{"role": "user", "content": prompt}]})
+                items = list(box["items"])
+            summary = _last_text(result)
+            tin, tout = usage.usage_from_messages(result.get("messages"))
+            tool_calls = _count_tool_calls(result.get("messages"))
+            model_name = MODEL_NAME or "default"
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        from src import observability
         usage.record(f"{market}:{phase}", model_name, tin, tout)
         observability.record_run(
             source=f"{market}:{phase}", model=model_name, ok=True,
             latency_ms=elapsed_ms, input_tokens=tin, output_tokens=tout,
-            tool_calls=_count_tool_calls(result.get("messages")),
+            tool_calls=tool_calls,
             proposals=len(items),
         )
     except Exception as e:
