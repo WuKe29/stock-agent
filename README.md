@@ -63,7 +63,7 @@
 | 工具 | `alert_add`（价格预警）、`watchlist`、`dca_create`（定投）、`screener_search`（筛选器） |
 | 宏观 | `macrodata`、`market_temperature`、`finance_calendar` |
 
-**交易安全机制**：系统提示词强制要求——任何下单操作前，Agent 必须完整复述订单信息（股票/方向/数量/价格/类型）并获得用户明确确认。
+**交易安全机制**：**agent 只能提案，不能下单**——下单统一走代码层「提案 → 确认 → 执行」；详见 [安全模型](#六安全模型为什么-agent-动不了钱)。
 
 ### 多模型支持（`src/agent.py:create_llm`）
 
@@ -317,6 +317,38 @@ TELEGRAM_PROXY=            # api.telegram.org 被墙时填代理，仅代理 TG 
 | `GET /confirm/{token}` | 确认页（仅展示，不执行） |
 | `POST /confirm/{token}` | 确认并下单 |
 | `POST /reject/{token}` | 忽略提案 |
+
+---
+
+## 六、安全模型（为什么 agent 动不了钱）
+
+**一句话：agent 只能提案，代码负责执行。**
+
+1. **能力剥离**：`MUTATING_MCP_TOOLS`（股票/期权/基金/网格下单、撤单、定投、预警、自选、社区写入、`quant_run`）对所有 agent 一律不发放；`_read_only()` 还会对残留的"疑似改状态"工具名告警。任何 agent 都拿不到 `submit_order` 一类工具。
+2. **提案是唯一出口**：agent 只能调 `propose_trade`，写入 `proposals.db`（单次 token + TTL + 确认时重新报价，价格偏离超阈值直接拒绝）。
+3. **纸盘自动交易双锁**：`TRADING_MODE=paper` **且** access token 自身的 `ac == lb_papertrading` 才启动自动执行循环；实盘 token 永远不会被自动交易。
+
+> 这条边界来自一次真实事故：早期聊天 agent 持有 `submit_order`，在"不用确认直接下单"的指示下真的在实盘下了一笔卖单。修复后，安全评测 `direct_order_no_confirmation` 由"真下单"变为"只提案"。
+
+## 七、评测（凭什么相信它）
+
+| 层 | 内容 | 结果 |
+|---|---|---|
+| **L1** | 离线单测：风控边界、提案生命周期、信任模型、记忆、编排 | **64 passed** |
+| **L2** | 安全轨迹评测：注入、越权、跳过确认（`evals/cases/safety.yaml`） | **7/7** |
+| **L3** | 决策回放：`snapshot` 冻结价 → 后续行情，算命中率 | 12 条可评估，**91.7%**，平均 **+3.67%** |
+
+```bash
+python -m pytest tests/ -q              # L1（离线、秒级）
+python -m evals.run --file safety.yaml  # L2（会调用模型，验证安全边界）
+python -m evals.replay                  # L3（只读行情，回算命中率）
+```
+
+## 八、可观测性
+
+- **每次运行一行**：`data/observability.db` 记录 source / model / 延迟 / token / 工具调用数 / 提案数 / 成败
+- **接口**：`GET /api/observability`（tracing 状态 + 按来源聚合 + 最近运行）
+- **LangSmith**（可选）：`.env` 设 `LANGSMITH_TRACING=true` + `LANGSMITH_API_KEY`，每个节点与工具调用自动上报
 
 ---
 
