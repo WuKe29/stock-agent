@@ -33,6 +33,27 @@ launchctl disable gui/$(id -u)/com.wuke.stock-agent
 > 先把服务停掉再拷 `data/`：SQLite 是 WAL 模式，运行中直接拷可能丢最近写入。
 > 停止后整个 `data/` 目录一起拷（含 `-wal`/`-shm` 也没关系）。
 
+## 2.5 fnOS（飞牛）专属说明
+
+1. **开 SSH**：设置 → 远程访问 → SSH → 启用（记下端口，默认 22）。
+2. **免密登录**（让 Mac 能自动部署）：把 Mac 的公钥贴到 NAS 用户目录：
+   ```bash
+   # Mac 上取公钥
+   cat ~/.ssh/id_rsa.pub
+   # NAS 上（你的登录用户）
+   mkdir -p ~/.ssh && chmod 700 ~/.ssh
+   echo "<粘贴公钥>" >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+   ```
+3. **Docker**：应用中心安装「Docker」，确保 `docker compose` 可用。
+4. **部署**：仓库根执行
+   ```bash
+   ./scripts/deploy_nas.sh
+   ```
+   会先检查 `ACCESS_PASSWORD` 和 `TELEGRAM_PROXY`，再 `docker compose up -d --build` 并轮询健康检查。
+
+> fnOS 通过 Tailscale / DDNS / 内网穿透暴露时，把 `HOST` 保持 `0.0.0.0`、
+> 端口映射保持 `8000:8000`；外网入口交给穿透层，不要直接开公网端口。
+
 ## 3. 传到 NAS
 
 任选其一：
