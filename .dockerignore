@@ -1,0 +1,16 @@
+# Build context hygiene: the app only needs pyproject.toml and src/.
+# Excluding these keeps secrets out of the daemon context and the image small.
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.idea
+.DS_Store
+data
+.env
+evals/reports
+tests
+docs
+*.md

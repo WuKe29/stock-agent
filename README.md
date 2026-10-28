@@ -394,18 +394,26 @@ python -m src.mcp.server  # MCP Server
 
 ## 部署（NAS / 服务器）
 
-项目已提供 `Dockerfile` 和 `docker-compose.yml`，飞牛OS、群晖等带 Docker 的 NAS 可直接跑。
+项目已提供 `Dockerfile`、`docker-compose.yml`、`.dockerignore`，群晖/飞牛/QNAP 等带 Docker 的 NAS 可直接跑。**完整步骤（含数据迁移、外网访问、排错）见 [docs/DEPLOY_NAS.md](docs/DEPLOY_NAS.md)**。
 
 ```bash
-# 传到 NAS 后
+# 1) 先在 Mac 上停掉本地服务 —— 同一套凭证只能有一个实例在跑
+launchctl bootout gui/$(id -u)/com.wuke.stock-agent
+launchctl disable gui/$(id -u)/com.wuke.stock-agent
+
+# 2) 代码 + .env + data/ 传到 NAS 后：
 cd /vol1/docker/stock-agent
-vim .env                      # 务必设置 ACCESS_PASSWORD
+vim .env                           # 必须设置 ACCESS_PASSWORD；确认 TELEGRAM_PROXY 为空
 docker compose up -d --build
+docker compose logs -f --tail=80   # 确认出现 "paper auto-trade: ON"
 # 内网访问 http://NAS内网IP:8000
 ```
 
 > ⚠️ **绑定到非 127.0.0.1 时必须设 `ACCESS_PASSWORD`**。本应用能真实下单，
-> 裸奔等于把券商账户挂在网上。未设密码时启动会打印警告。
+> 裸奔等于把券商账户挂在网上。
+>
+> ⚠️ **不要同时运行 Mac 和 NAS 两个实例**：会重复调度、重复交易（模拟盘也是），
+> 并争抢轮换同一个 MCP refresh token。
 
 ### 外网访问方案
 
