@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="640" viewBox="0 0 980 640" role="img" aria-label="多 Agent 交易分析系统架构">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .box{fill:#fff;stroke:#cbd5e1;stroke-width:1.5;rx:10}
+      .code{fill:#eff6ff;stroke:#93c5fd}
+      .llm{fill:#f5f3ff;stroke:#c4b5fd}
+      .store{fill:#ecfdf5;stroke:#6ee7b7}
+      .guard{fill:#fef2f2;stroke:#fca5a5}
+      .h{font:700 15px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#0f172a}
+      .t{font:13px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#0f172a}
+      .s{font:11px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#475569}
+      .lane{font:600 11px -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#64748b;letter-spacing:.08em}
+      .edge{stroke:#64748b;stroke-width:1.6;fill:none;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="980" height="640" fill="#f8fafc"/>
+
+  <text class="h" x="30" y="36">多 Agent 交易分析系统</text>
+  <text class="s" x="30" y="56">代码扫描 / 风控 / 执行 · 多个 LLM agent 负责判断 · 人只需确认（模拟盘自动确认并通知）</text>
+
+  <rect class="box" x="30" y="72" width="920" height="52" rx="10"/>
+  <text class="t" x="50" y="96">调度器 APScheduler</text>
+  <text class="s" x="50" y="114">港股 7 个时段 · 美股 7 个时段 · 每日日报（按交易所时区，节假日跳过）</text>
+
+  <line class="edge" x1="490" y1="124" x2="490" y2="150"/>
+  <text class="s" x="502" y="143">run_session(market, phase)</text>
+
+  <rect class="box" x="30" y="158" width="920" height="196" rx="10"/>
+  <text class="lane" x="48" y="180">多 AGENT 管道</text>
+
+  <rect class="code box" x="48" y="194" width="200" height="140" rx="10"/>
+  <text class="t" x="64" y="218">① scan（代码）</text>
+  <text class="s" x="64" y="240">持仓 + 成交活跃榜</text>
+  <text class="s" x="64" y="258">→ 候选（≤3）</text>
+  <text class="s" x="64" y="286">去重 · 上限 · 可复现</text>
+
+  <line class="edge" x1="248" y1="264" x2="264" y2="264"/>
+
+  <rect class="code box" x="264" y="194" width="200" height="140" rx="10"/>
+  <text class="t" x="280" y="218">② prefetch（代码）</text>
+  <text class="s" x="280" y="240">行情 / 技术 / 基本面 / 新闻</text>
+  <text class="s" x="280" y="258">一次抓齐</text>
+  <text class="s" x="280" y="286">避免 ReAct 工具循环烧 token</text>
+
+  <line class="edge" x1="464" y1="264" x2="480" y2="264"/>
+
+  <rect class="llm box" x="480" y="194" width="200" height="140" rx="10"/>
+  <text class="t" x="496" y="218">③ analyse（LLM × 3）</text>
+  <text class="s" x="496" y="240">技术 / 基本面 / 新闻</text>
+  <text class="s" x="496" y="258">并行 specialist</text>
+  <text class="s" x="496" y="286">各自独立工具集 · 只读</text>
+
+  <line class="edge" x1="680" y1="264" x2="696" y2="264"/>
+
+  <rect class="llm box" x="696" y="194" width="236" height="140" rx="10"/>
+  <text class="t" x="712" y="218">④ decide（LLM × 1）</text>
+  <text class="s" x="712" y="240">supervisor 汇总三方结论</text>
+  <text class="s" x="712" y="258">→ 严格 JSON 动作清单</text>
+  <text class="s" x="712" y="286">没把握就 actions 为空</text>
+
+  <line class="edge" x1="490" y1="354" x2="490" y2="380"/>
+
+  <rect class="store box" x="300" y="382" width="380" height="56" rx="10"/>
+  <text class="t" x="318" y="406">⑤ file（代码）· proposals.db</text>
+  <text class="s" x="318" y="424">propose_trade → 风控上限 → 单次 token / TTL / 价格偏离</text>
+
+  <line class="edge" x1="400" y1="438" x2="250" y2="470"/>
+  <line class="edge" x1="580" y1="438" x2="730" y2="470"/>
+
+  <rect class="store box" x="60" y="472" width="380" height="74" rx="10"/>
+  <text class="t" x="78" y="496">模拟盘：自动执行</text>
+  <text class="s" x="78" y="516">15s 轮询 pending → 下单 → 每笔 Telegram/邮件通知</text>
+  <text class="s" x="78" y="534">双锁：paper 配置 + token 的 ac=lb_papertrading</text>
+
+  <rect class="llm box" x="540" y="472" width="380" height="74" rx="10"/>
+  <text class="t" x="558" y="496">实盘：人工确认</text>
+  <text class="s" x="558" y="516">Telegram 按钮 / 仪表盘 / 邮件链接</text>
+  <text class="s" x="558" y="534">确认后才由代码执行；自动交易永不启动</text>
+
+  <rect class="guard box" x="30" y="566" width="920" height="48" rx="10"/>
+  <text class="t" x="50" y="588">代码层（agent 永远碰不到）</text>
+  <text class="s" x="50" y="606">MUTATING_MCP_TOOLS 能力剥离 · 单笔金额 / 单票占比 / 每日笔数 / 强制止损止盈 · SDK 执行与回报</text>
+</svg>

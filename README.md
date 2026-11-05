@@ -1,8 +1,28 @@
 # Stock Analysis Agent · 港股美股分析 Agent
 
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-64%20passing-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-green)
+![LangGraph](https://img.shields.io/badge/LangGraph-agent-1f6feb)
+![MCP](https://img.shields.io/badge/MCP-client%20%2B%20server-8a2be2)
+
 基于 **LangChain + LangGraph** 构建的股票分析与交易 AI Agent，专注港股（HKEX）和美股（NYSE/NASDAQ）市场。接入 **长桥（Longbridge）实时行情与交易接口**，支持 **MCP 协议**双向集成，附带 **ECharts 可视化仪表盘 + 内嵌 AI 对话助手**。
 
-> 📐 **架构与设计**（多 agent 编排、信任模型、评测、成本取舍）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+**核心原则：agent 只能提案，代码负责风控与执行。** 多 agent 编排 + 三层评测 + 代码级信任模型。
+
+![架构](docs/architecture.svg)
+
+> 📐 详细设计（分层、信任模型、评测数字、成本取舍）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## Demo
+
+| 界面 | 看什么 |
+|---|---|
+| **Web 仪表盘** | K 线 + 技术指标 + 持仓盈亏 + 内嵌 AI 对话（本地 127.0.0.1:8000） |
+| **Telegram 提案** | 定时分析产出提案 → 按钮确认/忽略；模拟盘自动执行并逐笔通知 |
+| **评测报告** | L1 64 项单测 / L2 安全轨迹 7/7 / L3 决策回放命中率 91.7%（见「评测」节） |
+
+<!-- 录好演示后取消注释：![演示](docs/assets/demo.gif) -->
 
 ## 核心能力一览
 
