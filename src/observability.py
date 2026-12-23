@@ -15,6 +15,7 @@ the standard environment variables and trace every node and tool call:
 instead of leaving the user to guess.
 """
 
+import json
 import logging
 import os
 import sqlite3
@@ -56,6 +57,8 @@ def _conn() -> sqlite3.Connection:
             error        TEXT
         )
     """)
+    if "diagnostics" not in {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}:
+        conn.execute("ALTER TABLE runs ADD COLUMN diagnostics TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_day ON runs(day)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_source ON runs(source)")
     return conn
@@ -72,6 +75,7 @@ def record_run(
     tool_calls: int = 0,
     proposals: int = 0,
     error: str = "",
+    diagnostics: dict | None = None,
 ) -> str:
     """Append one run record. Never raises — observability must not break a run."""
     run_id = uuid.uuid4().hex[:12]
@@ -79,13 +83,13 @@ def record_run(
         with _lock, _conn() as c:
             c.execute(
                 "INSERT INTO runs (run_id, ts, day, source, model, ok, latency_ms, "
-                "input_tokens, output_tokens, tool_calls, proposals, error) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "input_tokens, output_tokens, tool_calls, proposals, error, diagnostics) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, time.time(), time.strftime("%Y-%m-%d"), source, model,
                  1 if ok else 0, max(int(latency_ms or 0), 0),
                  int(input_tokens or 0), int(output_tokens or 0),
                  int(tool_calls or 0), int(proposals or 0),
-                 (error or None)),
+                 (error or None), json.dumps(diagnostics or {}, ensure_ascii=False)),
             )
     except Exception:
         logger.warning("observability record failed", exc_info=True)
@@ -136,7 +140,7 @@ def recent_runs(limit: int = 50) -> list[dict]:
     with _lock, _conn() as c:
         rows = c.execute(
             "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [_row_dict(r) for r in rows]
+    return [dict(r, diagnostics=json.loads(r["diagnostics"] or "{}")) for r in rows]
 
 
 def tracing_status() -> dict:

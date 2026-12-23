@@ -5,9 +5,13 @@ Holidays are handled inside the job (see calendar.is_trading_day) rather than
 here, because the exchange calendar is only known at run time.
 """
 
+import asyncio
 import logging
 import os
+import time
+from datetime import datetime, timezone
 
+from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -46,8 +50,6 @@ SESSION_TIMES = {
 
 def _enabled_phases(market: str) -> dict[str, tuple]:
     """Phases for a market, optionally narrowed by PHASES_HK / PHASES_US."""
-    import os
-
     all_phases = SESSION_TIMES[market]
     raw = os.getenv(f"PHASES_{market}", "").strip()
     if not raw:
@@ -71,6 +73,7 @@ REPORT_TZ = os.getenv("REPORT_TZ", "Asia/Hong_Kong")
 
 def build_scheduler() -> AsyncIOScheduler:
     sched = AsyncIOScheduler(timezone="UTC")
+    sched.add_listener(_missed, EVENT_JOB_MISSED)
 
     for market in WATCH_MARKETS:
         if market not in SESSION_TIMES:
@@ -109,3 +112,33 @@ def next_runs(sched: AsyncIOScheduler) -> list[dict]:
         {"id": j.id, "next_run": j.next_run_time.isoformat() if j.next_run_time else None}
         for j in sched.get_jobs()
     ]
+
+
+def _missed(event) -> None:
+    from src import observability
+    observability.record_run(
+        source=f"scheduler:{event.job_id}", model="scheduler", ok=False,
+        latency_ms=0, error=f"missed: {event.scheduled_run_time.isoformat()}",
+    )
+
+
+def overdue_jobs(sched, now: datetime) -> list[str]:
+    return [j.id for j in sched.get_jobs() if j.next_run_time
+            and (now - j.next_run_time).total_seconds() > 5]
+
+
+async def watch_clock(sched: AsyncIOScheduler, interval: float = 30) -> None:
+    """After laptop sleep, refresh stale monotonic timers against wall time.
+
+    APScheduler itself still owns grace periods, coalescing and execution.
+    Never call run_session here or replay expired recommendations.
+    """
+    previous = time.time()
+    while True:
+        await asyncio.sleep(interval)
+        now = time.time()
+        overdue = overdue_jobs(sched, datetime.now(timezone.utc))
+        if overdue or abs(now - previous - interval) > 5:
+            logger.warning("Scheduler clock resync: gap=%.1fs overdue=%s", now - previous, overdue)
+            sched.wakeup()
+        previous = now

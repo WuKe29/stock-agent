@@ -1,6 +1,9 @@
 """FastAPI web app: stock data API + visualization dashboard."""
 
 import asyncio
+from html import escape
+from urllib.parse import urlsplit
+
 import hashlib
 import json
 import logging
@@ -21,7 +24,7 @@ from src.logging_setup import configure as configure_logging
 # Before any other src import, so nothing logs into the void on the way up.
 configure_logging()
 
-from src import conversations
+from src import conversations, proposals
 from src.tools.market_data import _normalize_symbol
 from src.tools.symbols import search_symbols
 
@@ -49,9 +52,10 @@ async def lifespan(_app: FastAPI):
     tasks = []
 
     if ENABLE_SCHEDULER:
-        from src.scheduler.runner import build_scheduler, next_runs
+        from src.scheduler.runner import build_scheduler, next_runs, watch_clock
         sched = build_scheduler()
         sched.start()
+        tasks.append(asyncio.create_task(watch_clock(sched)))
         _app.state.scheduler = sched
         logger.info("scheduler started: %s", next_runs(sched))
 
@@ -75,7 +79,7 @@ async def lifespan(_app: FastAPI):
         from src.scheduler.jobs import auto_confirm_loop
         tasks.append(asyncio.create_task(auto_confirm_loop()))
         logger.info(
-            "paper auto-trade: ON — proposals execute without confirmation, "
+            "paper auto-trade: ON — only scheduled proposals execute automatically, "
             "each result is notified")
     else:
         logger.info("paper auto-trade: off — proposals wait for confirmation")
@@ -89,6 +93,7 @@ async def lifespan(_app: FastAPI):
             await asyncio.gather(*tasks, return_exceptions=True)
         if sched:
             sched.shutdown(wait=False)
+            _app.state.scheduler = None
 
 
 app = FastAPI(title="Stock Analysis Dashboard", lifespan=lifespan)
@@ -125,7 +130,18 @@ font-size:14px;font-weight:600;cursor:pointer}.err{color:#e5484d;font-size:13px;
 
 @app.middleware("http")
 async def auth_guard(request: Request, call_next):
-    if not ACCESS_PASSWORD:  # auth disabled (local dev)
+    # Do not let another website submit actions to a local dashboard.
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if (origin and urlsplit(origin).netloc != request.headers.get("host")) or (
+                request.headers.get("sec-fetch-site") == "cross-site"):
+            return JSONResponse({"detail": "跨站请求已拒绝"}, status_code=403)
+    if request.url.path == "/healthz" and request.method == "GET":
+        return await call_next(request)
+    if not ACCESS_PASSWORD:
+        local = {"127.0.0.1", "localhost", "::1"}
+        if not request.client or request.client.host not in local or request.url.hostname not in local:
+            return JSONResponse({"detail": "远程访问需要配置 ACCESS_PASSWORD"}, status_code=403)
         return await call_next(request)
     path = request.url.path
     if path == "/login":
@@ -510,6 +526,12 @@ async def api_chat(payload: dict = Body(...)):
         conversation_id = conversations.create(message)
 
     async def gen():
+        from src.tools.propose import collecting
+        with collecting(f"chat:{conversation_id}") as box:
+            async for event in stream(box):
+                yield event
+
+    async def stream(box):
         try:
             agent = await _get_agent()
         except Exception as e:
@@ -524,14 +546,26 @@ async def api_chat(payload: dict = Body(...)):
         conversations.add_message(conversation_id, "user", message)
         history = conversations.context(conversation_id)
         parts = []
-        tin = tout = tool_calls = 0
+        tin = tout = tool_calls = emitted = 0
         started = time.monotonic()
         try:
             async for chunk, meta in agent.astream(
                 {"messages": history}, stream_mode="messages"
             ):
                 if chunk.__class__.__name__ == "ToolMessage":
-                    yield _nd({"type": "tool_end", "name": getattr(chunk, "name", "")})
+                    name = getattr(chunk, "name", "")
+                    yield _nd({"type": "tool_end", "name": name})
+                    # Trust the collector from this invocation, never model text.
+                    for item in box["items"][emitted:]:
+                        yield _nd({"type": "proposal", "proposal": _chat_card(item)})
+                        emitted += 1
+                    if name == "propose_trade":
+                        try:
+                            receipt = json.loads(chunk.content)
+                        except (TypeError, ValueError):
+                            receipt = {}
+                        if isinstance(receipt, dict) and receipt.get("error"):
+                            yield _nd({"type": "proposal_error", "text": str(receipt["error"])[:400]})
                     continue
                 um = getattr(chunk, "usage_metadata", None)
                 if um:   # final chunk of each model turn (stream_usage=True)
@@ -546,6 +580,9 @@ async def api_chat(payload: dict = Body(...)):
                     parts.append(text)
                     yield _nd({"type": "token", "text": text})
 
+            for item in box["items"][emitted:]:
+                yield _nd({"type": "proposal", "proposal": _chat_card(item)})
+                emitted += 1
             conversations.add_message(conversation_id, "assistant", "".join(parts))
             from src import observability, usage
             from src.config import MODEL_NAME
@@ -554,20 +591,28 @@ async def api_chat(payload: dict = Body(...)):
             observability.record_run(
                 source="chat", model=model_name, ok=True,
                 latency_ms=int((time.monotonic() - started) * 1000),
-                input_tokens=tin, output_tokens=tout, tool_calls=tool_calls)
+                input_tokens=tin, output_tokens=tout, tool_calls=tool_calls,
+                proposals=len(box["items"]))
             yield _nd({"type": "done"})
         except Exception as e:
             _record_chat_failure(started, e)
             logger.exception("chat failed in conversation %s", conversation_id)
             # Roll the failed turn back so the stored history only ever holds
             # question/answer pairs.
-            conversations.drop_last_message(conversation_id)
+            if box["items"]:
+                for item in box["items"][emitted:]:
+                    yield _nd({"type": "proposal", "proposal": _chat_card(item)})
+                conversations.add_message(conversation_id, "assistant",
+                                          "分析中断，已记录的提案请在卡片中核对。")
+            else:
+                conversations.drop_last_message(conversation_id)
             if new_conversation and conversations.is_empty(conversation_id):
                 conversations.delete(conversation_id)
                 yield _nd({"type": "conversation", "id": 0, "new": False})
             yield _nd({"type": "error", "text": str(e)})
 
-    return StreamingResponse(gen(), media_type="application/x-ndjson")
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/chat/clear")
@@ -594,10 +639,12 @@ def api_conversations():
 def api_conversation(conversation_id: int):
     if not conversations.exists(conversation_id):
         raise HTTPException(status_code=404, detail="conversation not found")
-    return {
+    proposals.expire_stale()
+    return JSONResponse({
         "id": conversation_id,
         "messages": conversations.messages(conversation_id),
-    }
+        "proposals": [_chat_card(p) for p in proposals.for_conversation(conversation_id)],
+    }, headers={"Cache-Control": "no-store"})
 
 
 @app.delete("/api/conversations/{conversation_id}")
@@ -619,6 +666,63 @@ def api_conversation_rename(conversation_id: int, payload: dict = Body(...)):
 
 
 # ---------------------------------------------------------------- proposals
+
+def _chat_card(p: dict) -> dict:
+    from src import config
+    from src.agent import account_channel
+    fields = ("id", "symbol", "name", "side", "quantity", "order_type", "price",
+              "currency", "reason", "status", "expires_at", "created_at", "order_id",
+              "filled_at", "closed_at")
+    card = {key: p.get(key) for key in fields}
+    channel = account_channel()
+    mode = "paper" if channel == "lb_papertrading" else "live" if channel == "lb" else "unknown"
+    card["mode"] = mode
+    card["executable"] = (config.TRADING_ENABLED and mode != "unknown"
+                          and mode == config.TRADING_MODE
+                          and p.get("account_ref") == proposals.account_ref())
+    if p["status"] == proposals.PENDING:
+        card["approval"] = p["token"]
+    return card
+
+
+@app.post("/api/conversations/{conversation_id}/proposals/{proposal_id}")
+async def decide_chat_proposal(conversation_id: int, proposal_id: int,
+                               request: Request, payload: dict = Body(...)):
+    from src.scheduler.jobs import execute_proposal
+
+    if request.headers.get("X-Trade-Review") != "1":
+        raise HTTPException(403, "请使用交易提案卡片")
+    action = payload.get("action")
+    if action not in ("confirm", "reject"):
+        raise HTTPException(400, "未知操作")
+    token = payload.get("approval")
+    p = proposals.get(token) if isinstance(token, str) else None
+    if (not p or p["id"] != proposal_id or p["session"] != f"chat:{conversation_id}"
+            or not conversations.exists(conversation_id)):
+        raise HTTPException(404, "会话或提案无效")
+    proposals.expire_stale()
+    p = proposals.get(token)
+    if p["status"] != proposals.PENDING:
+        raise HTTPException(409, "提案已处理或过期，请刷新会话")
+    if action == "confirm":
+        card = _chat_card(p)
+        if not card["executable"] or payload.get("mode") != card["mode"]:
+            raise HTTPException(409, "交易已禁用或账户与提案不一致")
+        message = await execute_proposal(token, chat_id=conversation_id)
+    else:
+        if not proposals.reject(token):
+            raise HTTPException(409, "提案已处理，请刷新会话")
+        message = "已忽略提案"
+    return JSONResponse({"proposal": _chat_card(proposals.get(token)), "message": message},
+                        headers={"Cache-Control": "no-store"})
+
+
+def _require_legacy_proposal(token: str):
+    p = proposals.get(token)
+    if p and p["session"].startswith("chat:"):
+        raise HTTPException(403, "请回到原会话复核提案")
+    return p
+
 
 _CONFIRM_PAGE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>确认交易</title>
@@ -645,7 +749,7 @@ def confirm_page(token: str):
     """Show a proposal. Deliberately does not execute — that needs the POST."""
     from src import proposals
 
-    p = proposals.get(token)
+    p = _require_legacy_proposal(token)
     if not p:
         return HTMLResponse(_CONFIRM_PAGE.format(
             body='<h1>提案不存在</h1><div class="msg">链接无效或已被清理。</div>'), status_code=404)
@@ -654,7 +758,7 @@ def confirm_page(token: str):
             body=f'<h1>提案已处理</h1><div class="msg">当前状态：{p["status"]}</div>'))
 
     body = (
-        f'<h1>确认这笔交易？</h1><pre>{_proposal_text(p)}</pre>'
+        f'<h1>确认这笔交易？</h1><pre>{escape(_proposal_text(p))}</pre>'
         f'<form method="post" action="/confirm/{token}"><button class="go">确认执行</button></form>'
         f'<form method="post" action="/reject/{token}"><button class="no">忽略</button></form>'
     )
@@ -664,14 +768,16 @@ def confirm_page(token: str):
 @app.post("/confirm/{token}")
 async def confirm_execute(token: str):
     from src.scheduler.jobs import execute_proposal
+    _require_legacy_proposal(token)
     result = await execute_proposal(token)
     return HTMLResponse(_CONFIRM_PAGE.format(
-        body=f'<h1>执行结果</h1><div class="msg">{result}</div>'))
+        body=f'<h1>执行结果</h1><div class="msg">{escape(result)}</div>'))
 
 
 @app.post("/reject/{token}")
 def confirm_reject(token: str):
     from src import proposals
+    _require_legacy_proposal(token)
     ok = proposals.reject(token)
     return HTMLResponse(_CONFIRM_PAGE.format(
         body=f'<h1>{"已忽略" if ok else "无法忽略"}</h1>'
@@ -703,7 +809,9 @@ def api_observability(
 def api_proposals(limit: int = Query(30, ge=1, le=200)):
     from src import proposals
     proposals.expire_stale()
-    return {"proposals": proposals.list_recent(limit)}
+    return {"proposals": [{k: v for k, v in p.items()
+                           if k not in {"token", "confirm_code", "account_ref"}}
+                          for p in proposals.list_recent(limit)]}
 
 
 @app.get("/api/scheduler")
@@ -711,9 +819,25 @@ def api_scheduler():
     from src.config import ENABLE_SCHEDULER
     sched = getattr(app.state, "scheduler", None)
     if not sched:
-        return {"enabled": ENABLE_SCHEDULER, "jobs": []}
-    from src.scheduler.runner import next_runs
-    return {"enabled": True, "jobs": next_runs(sched)}
+        return {"enabled": ENABLE_SCHEDULER, "jobs": [], "overdue": []}
+    from datetime import datetime, timezone
+    from src.scheduler.runner import next_runs, overdue_jobs
+    return {"enabled": True, "jobs": next_runs(sched),
+            "overdue": overdue_jobs(sched, datetime.now(timezone.utc))}
+
+
+@app.get("/healthz")
+def healthz():
+    """Minimal readiness probe, even when the dashboard requires authentication."""
+    status = api_scheduler()
+    ready = not status["enabled"] or (bool(status["jobs"]) and not status["overdue"])
+    return JSONResponse({
+        "status": "ok" if ready else "degraded",
+        "chat_review": True,
+        "scheduler_enabled": status["enabled"],
+        "jobs": len(status["jobs"]),
+        "overdue": len(status["overdue"]),
+    }, status_code=200 if ready else 503, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/scheduler/run")
@@ -746,9 +870,7 @@ def main():
     port = int(os.getenv("PORT", "8000"))
     host = os.getenv("HOST", "127.0.0.1")  # Docker sets HOST=0.0.0.0
     if host != "127.0.0.1" and not ACCESS_PASSWORD:
-        logger.critical(
-            "bound to %s with no ACCESS_PASSWORD — anyone who can reach this "
-            "port can browse the dashboard and place trades", host)
+        logger.warning("No ACCESS_PASSWORD configured, remote dashboard requests will be refused")
     uvicorn.run(app, host=host, port=port)
 
 

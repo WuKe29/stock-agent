@@ -135,5 +135,5 @@ async def poll_loop(handler: Callable[[str, dict], Awaitable[str]]) -> None:
             logger.debug("telegram long-poll dropped (%s), reconnecting", type(e).__name__)
             await asyncio.sleep(1)
         except Exception as e:
-            logger.error("telegram poll error: %s", e)
+            logger.error("telegram poll error: %s", type(e).__name__)
             await asyncio.sleep(5)   # back off, then keep going

@@ -19,7 +19,7 @@
   <rect width="980" height="640" fill="#f8fafc"/>
 
   <text class="h" x="30" y="36">多 Agent 交易分析系统</text>
-  <text class="s" x="30" y="56">代码扫描 / 风控 / 执行 · 多个 LLM agent 负责判断 · 人只需确认（模拟盘自动确认并通知）</text>
+  <text class="s" x="30" y="56">定时分析 · 代码负责扫描、校验与执行 · 聊天提案独立审批</text>
 
   <rect class="box" x="30" y="72" width="920" height="52" rx="10"/>
   <text class="t" x="50" y="96">调度器 APScheduler</text>
@@ -34,7 +34,7 @@
   <rect class="code box" x="48" y="194" width="200" height="140" rx="10"/>
   <text class="t" x="64" y="218">① scan（代码）</text>
   <text class="s" x="64" y="240">持仓 + 成交活跃榜</text>
-  <text class="s" x="64" y="258">→ 候选（≤3）</text>
+  <text class="s" x="64" y="258">候选上限可配置</text>
   <text class="s" x="64" y="286">去重 · 上限 · 可复现</text>
 
   <line class="edge" x1="248" y1="264" x2="264" y2="264"/>
@@ -43,7 +43,7 @@
   <text class="t" x="280" y="218">② prefetch（代码）</text>
   <text class="s" x="280" y="240">行情 / 技术 / 基本面 / 新闻</text>
   <text class="s" x="280" y="258">一次抓齐</text>
-  <text class="s" x="280" y="286">避免 ReAct 工具循环烧 token</text>
+  <text class="s" x="280" y="286">减少重复调用与上下文开销</text>
 
   <line class="edge" x1="464" y1="264" x2="480" y2="264"/>
 
@@ -59,7 +59,7 @@
   <text class="t" x="712" y="218">④ decide（LLM × 1）</text>
   <text class="s" x="712" y="240">supervisor 汇总三方结论</text>
   <text class="s" x="712" y="258">→ 严格 JSON 动作清单</text>
-  <text class="s" x="712" y="286">没把握就 actions 为空</text>
+  <text class="s" x="712" y="286">记录观望、格式异常与拒绝原因</text>
 
   <line class="edge" x1="490" y1="354" x2="490" y2="380"/>
 
@@ -71,16 +71,16 @@
   <line class="edge" x1="580" y1="438" x2="730" y2="470"/>
 
   <rect class="store box" x="60" y="472" width="380" height="74" rx="10"/>
-  <text class="t" x="78" y="496">模拟盘：自动执行</text>
-  <text class="s" x="78" y="516">15s 轮询 pending → 下单 → 每笔 Telegram/邮件通知</text>
-  <text class="s" x="78" y="534">双锁：paper 配置 + token 的 ac=lb_papertrading</text>
+  <text class="t" x="78" y="496">定时模拟盘 · 可选自动执行</text>
+  <text class="s" x="78" y="516">15 秒轮询指定时段提案，排除所有聊天提案</text>
+  <text class="s" x="78" y="534">检查交易开关、模拟账户、自动执行选项与账户绑定</text>
 
   <rect class="llm box" x="540" y="472" width="380" height="74" rx="10"/>
-  <text class="t" x="558" y="496">实盘：人工确认</text>
-  <text class="s" x="558" y="516">Telegram 按钮 / 仪表盘 / 邮件链接</text>
-  <text class="s" x="558" y="534">确认后才由代码执行；自动交易永不启动</text>
+  <text class="t" x="558" y="496">人工确认 · 实盘或关闭自动执行的模拟盘</text>
+  <text class="s" x="558" y="516">定时提案经 Telegram 或邮件链接确认</text>
+  <text class="s" x="558" y="534">聊天提案仅在原会话确认，终端使用独立链接</text>
 
   <rect class="guard box" x="30" y="566" width="920" height="48" rx="10"/>
-  <text class="t" x="50" y="588">代码层（agent 永远碰不到）</text>
-  <text class="s" x="50" y="606">MUTATING_MCP_TOOLS 能力剥离 · 单笔金额 / 单票占比 / 每日笔数 / 强制止损止盈 · SDK 执行与回报</text>
+  <text class="t" x="50" y="588">执行前复核</text>
+  <text class="s" x="50" y="606">只读 MCP 工具白名单 · 单笔金额 / 单票占比 / 每日笔数 / 强制止损止盈 · SDK 执行与回报</text>
 </svg>

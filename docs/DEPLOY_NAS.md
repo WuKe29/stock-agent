@@ -92,8 +92,8 @@ DEEPSEEK_API_KEY=...
 
 # —— 交易模式：先跑模拟盘
 TRADING_MODE=paper
-AUTO_CONFIRM_PAPER=true
-TRADING_ENABLED=true
+AUTO_CONFIRM_PAPER=false
+TRADING_ENABLED=false  # 首次部署关闭委托提交，确认账户及配置后再启用
 
 # —— 多 agent
 MULTI_AGENT_ENABLED=true
@@ -131,8 +131,8 @@ Uvicorn running on http://0.0.0.0:8000
 ## 6. 验证
 
 ```bash
-curl http://127.0.0.1:8000/api/status            # {"data_source":"longbridge"}
-curl http://127.0.0.1:8000/api/observability     # tracing / 运行聚合
+curl -fsS http://127.0.0.1:8000/healthz          # 服务就绪与调度状态
+# 登录仪表盘后通过 /api/status 与 /api/observability 检查数据源和运行记录
 docker compose ps                                # healthy
 ```
 浏览器打开 `http://NAS内网IP:8000`，用 `ACCESS_PASSWORD` 登录。

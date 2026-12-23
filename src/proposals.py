@@ -1,8 +1,8 @@
 """Trade proposal store.
 
 A scheduled analysis run never places orders directly. It records *proposals*
-here; each one carries a single-use token and expires, and only an explicit
-confirmation from the owner turns a proposal into a real order.
+here; each one carries a single-use token and expires, and chat proposals require
+explicit owner confirmation even if scheduled paper trading is automatic.
 
 SQLite because this must survive restarts — an unconfirmed proposal that
 silently vanished (or, worse, one that could be replayed) is a real-money bug.
@@ -11,6 +11,7 @@ silently vanished (or, worse, one that could be replayed) is a real-money bug.
 from contextlib import contextmanager, closing
 from zoneinfo import ZoneInfo
 
+import hashlib
 import json
 import os
 import secrets
@@ -58,6 +59,14 @@ def symbol_key(symbol: str) -> str:
     return s
 
 
+def account_ref() -> str:
+    """Invalidate authorizations across account/credential or trading-mode changes."""
+    from src import config
+    return hashlib.sha256(
+        f"{config.TRADING_MODE}:{config.LONGBRIDGE_ACCESS_TOKEN}".encode()
+    ).hexdigest()
+
+
 def init_db() -> None:
     with _lock, _conn() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -89,7 +98,7 @@ def init_db() -> None:
         # additive migrations for databases created by earlier versions
         have = {r["name"] for r in c.execute("PRAGMA table_info(proposals)")}
         for col in ("snapshot", "order_id", "confirm_code", "symbol_key",
-                    "filled_at", "closed_at", "reserved_value"):
+                    "filled_at", "closed_at", "reserved_value", "account_ref"):
             if col not in have:
                 c.execute(f"ALTER TABLE proposals ADD COLUMN {col} TEXT")
         if "symbol_key" not in have:
@@ -128,7 +137,7 @@ def create(
         "order_type": order_type.upper(), "price": price, "currency": currency,
         "reason": reason, "conviction": conviction, "status": PENDING,
         "snapshot": json.dumps(snapshot, ensure_ascii=False) if snapshot else None,
-        "symbol_key": symbol_key(symbol),
+        "symbol_key": symbol_key(symbol), "account_ref": account_ref(),
     }
     with _lock, _conn() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -230,7 +239,17 @@ def find_pending(symbol: str, side: str) -> Optional[dict]:
     return dict(r) if r else None
 
 
-def list_pending(limit: int = 20) -> list[dict]:
+def for_conversation(conversation_id: int) -> list[dict]:
+    init_db()
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT * FROM proposals WHERE session=? ORDER BY id",
+            (f"chat:{conversation_id}",),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def list_pending(limit: int = 20, *, sessions: tuple[str, ...] | None = None) -> list[dict]:
     """Every unexpired pending proposal, oldest first.
 
     The paper auto-trader drains this; oldest first so an older decision is
@@ -239,9 +258,14 @@ def list_pending(limit: int = 20) -> list[dict]:
     init_db()
     now = datetime.now(timezone.utc).isoformat()
     with _lock, _conn() as c:
+        if sessions == ():
+            return []
+        allowed = ("AND session IN (" + ",".join("?" for _ in sessions) + ") "
+                   if sessions else "")
         rows = c.execute(
-            "SELECT * FROM proposals WHERE status = ? AND expires_at > ? "
-            "ORDER BY id LIMIT ?", (PENDING, now, limit)).fetchall()
+            "SELECT * FROM proposals WHERE status = ? AND expires_at > ? " + allowed +
+            "ORDER BY id LIMIT ?", (PENDING, now, *(sessions or ()), limit),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -259,7 +283,7 @@ def recent_decisions(days: int = 7, limit: int = 25) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def claim(token: str) -> tuple[Optional[dict], str]:
+def claim(token: str, *, chat_id: int | None = None) -> tuple[Optional[dict], str]:
     """Atomically move a pending proposal to approved.
 
     Returns (proposal, reason). `proposal` is None when the claim failed;
@@ -274,6 +298,10 @@ def claim(token: str) -> tuple[Optional[dict], str]:
         if not r:
             return None, "not_found"
         p = dict(r)
+        # The chat endpoint is the only caller allowed to authorize a web card.
+        if (chat_id is not None or p["session"].startswith("chat:")) and (
+                chat_id is None or p["session"] != f"chat:{chat_id}"):
+            return None, "wrong_channel"
         if p["status"] != PENDING:
             return None, f"already_{p['status']}"
         if datetime.fromisoformat(p["expires_at"]) < now:

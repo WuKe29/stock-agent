@@ -58,7 +58,7 @@ async def run_session(market: str, phase: str) -> None:
     label = session_label(market, phase)
     day = today_in(market)
 
-    if not is_trading_day(market, day):
+    if not await asyncio.to_thread(is_trading_day, market, day):
         logger.info("%s: %s is not a trading day, skipping", label, day)
         return
 
@@ -102,12 +102,13 @@ async def run_session(market: str, phase: str) -> None:
         from src import usage
         from src.config import MODEL_NAME, MULTI_AGENT_ENABLED
 
+        diagnostics = {}
         if MULTI_AGENT_ENABLED:
             # scan (code) -> 3 parallel specialists -> supervisor -> file proposals
             from src.agents.pipeline import run_multi_agent_session
             summary, items, tin, tout = await run_multi_agent_session(
-                market, phase, port, balances)
-            tool_calls = 0
+                market, phase, port, balances, diagnostics=diagnostics)
+            tool_calls = diagnostics["tool_calls"]
             model_name = "multi-agent"
         else:
             agent = await get_agent()
@@ -122,8 +123,12 @@ async def run_session(market: str, phase: str) -> None:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         from src import observability
         usage.record(f"{market}:{phase}", model_name, tin, tout)
+        failure = diagnostics.get("outcome") in {
+            "scan_error", "account_unavailable", "invalid_response", "no_analysts", "no_candidates"
+        }
         observability.record_run(
-            source=f"{market}:{phase}", model=model_name, ok=True,
+            source=f"{market}:{phase}", model=model_name, ok=not failure,
+            diagnostics=diagnostics, error=summary[:180] if failure else "",
             latency_ms=elapsed_ms, input_tokens=tin, output_tokens=tout,
             tool_calls=tool_calls,
             proposals=len(items),
@@ -313,12 +318,13 @@ def _confirm_link(token: str) -> str:
 
 # ------------------------------------------------------------- execution
 
-async def execute_proposal(token: str) -> str:
+async def execute_proposal(token: str, *, chat_id: int | None = None) -> str:
     """Confirm and place a proposed order. Returns a short human-readable result."""
-    p, why = proposals.claim(token)
+    p, why = proposals.claim(token, chat_id=chat_id)
     if p is None:
         return {
             "not_found": "提案不存在",
+            "wrong_channel": "请回到原会话复核提案",
             "expired": "提案已过期，未执行",
             "already_claimed": "提案已被处理",
         }.get(why, f"提案状态为 {why.replace('already_', '')}，未执行")
@@ -374,6 +380,13 @@ def _preflight(p, outstanding):
     from src.config import TRADING_ENABLED
 
     _validate_order(p)
+    if not p.get("account_ref") or p["account_ref"] != proposals.account_ref():
+        raise ValueError("账户配置已变更或旧版授权未绑定账户，请重新创建提案")
+    from src import config
+    from src.agent import account_channel
+    expected = {"paper": "lb_papertrading", "live": "lb"}.get(config.TRADING_MODE)
+    if not expected or account_channel() != expected:
+        raise ValueError("交易模式与账户不匹配，禁止提交")
     if not TRADING_ENABLED:
         raise ValueError("TRADING_ENABLED=false，禁止下单")
     if any(r["status"] == "submitting" for r in outstanding):
@@ -408,8 +421,18 @@ def _refresh_orders():
                 logger.warning("retaining reservation for %s", row["order_id"], exc_info=True)
 
 
+def paper_queue() -> list[dict]:
+    """Only allow known schedule sources. Never drain web, CLI or legacy chat."""
+    from src.agent import paper_autotrade_enabled
+    if not paper_autotrade_enabled():
+        return []
+    sessions = tuple(f"{market}:{phase}" for market in MARKET_TZ for phase in PHASE_NAME)
+    return [p for p in proposals.list_pending(sessions=sessions)
+            if p.get("account_ref") == proposals.account_ref()]
+
+
 async def auto_confirm_loop(interval: float = 15.0) -> None:
-    """Paper-only: drain pending proposals without waiting for a human.
+    """Paper-only: drain scheduled proposals, never user chat or CLI proposals.
 
     The proposal is still recorded, TTL-checked and price-drift checked, and
     every result is notified — the only thing removed is the tap. The caller
@@ -420,7 +443,7 @@ async def auto_confirm_loop(interval: float = 15.0) -> None:
     while True:
         try:
             proposals.expire_stale()
-            for p in proposals.list_pending():
+            for p in paper_queue():
                 result = await execute_proposal(p["token"])
                 logger.info("paper auto-execute #%s %s %s -> %s",
                             p["id"], p["symbol"], p["side"], result[:100])
@@ -582,6 +605,9 @@ async def handle_telegram_callback(data: str, cq: dict) -> str:
     if not token:
         return "无效操作"
 
+    p = proposals.get(token)
+    if p and p["session"].startswith("chat:"):
+        return "请回到原会话复核提案"
     if action == "no":
         ok = proposals.reject(token)
         text = "已忽略该提案" if ok else "该提案已处理或不存在"

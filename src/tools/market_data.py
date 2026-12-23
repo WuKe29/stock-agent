@@ -19,17 +19,19 @@ def _normalize_symbol(symbol: str) -> str:
 def get_stock_quote(symbol: str) -> str:
     """Get real-time quote for a stock. Use HK stock codes like '9988' for Alibaba-HK,
     or US tickers like 'AAPL' for Apple. Returns price, change, volume, and key metrics."""
-    from src.datasource import get_info, get_quote
+    from src.datasource import get_info, get_quote, instrument_terms
 
     symbol = _normalize_symbol(symbol)
     try:
         q = get_quote(symbol) or {}
         info = get_info(symbol)
+        terms = instrument_terms(symbol)
 
         result = {
             "symbol": symbol,
             "name": info.get("shortName", info.get("longName", symbol)),
-            "currency": info.get("currency", "N/A"),
+            "currency": terms.get("currency") or info.get("currency") or q.get("currency"),
+            "lot_size": terms.get("lot_size") or None,
             "price": q.get("price"),
             "previous_close": q.get("previous_close"),
             "open": q.get("open"),

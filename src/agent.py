@@ -160,7 +160,8 @@ def paper_autotrade_enabled() -> bool:
     from src import config
 
     return (
-        config.TRADING_MODE == "paper"
+        config.TRADING_ENABLED
+        and config.TRADING_MODE == "paper"
         and config.AUTO_CONFIRM_PAPER
         and account_channel() == "lb_papertrading"
     )
@@ -272,9 +273,8 @@ async def load_mcp_tools() -> list:
                 "refresh_failed",
                 "⚠️ 长桥 MCP token 续期失败",
                 "MCP token 即将过期（或已过期），自动续期没有成功。\n"
-                "过期后 147 个长桥工具（行情/账户/交易）将全部不可用，"
-                "系统会降级到 yfinance 延迟数据。\n\n"
-                "处理：到长桥 Connect 页面重新生成授权码，发给 Agent 重新兑换。",
+                "过期后 MCP 工具可能无法使用。长桥 SDK 使用独立凭证。\n\n"
+                "请通过长桥 Connect 重新授权，并在本地更新凭证。",
             )
 
     class _AuthDead(Exception):
@@ -324,8 +324,8 @@ async def load_mcp_tools() -> list:
             "auth_dead",
             "⚠️ 长桥 MCP token 失效，已降级",
             f"MCP token 无法通过验证（{auth_err}），自动续期也未成功。\n"
-            "长桥工具（行情/账户/交易）全部不可用，已降级到 yfinance 延迟数据。\n\n"
-            "处理：到长桥 Connect 页面重新生成授权码，发给 Agent 重新兑换。",
+            "本次无法使用 MCP 工具。长桥 SDK 使用独立凭证。\n\n"
+            "请通过长桥 Connect 重新授权，并在本地更新凭证。",
         )
         logger.error("Longbridge MCP auth dead: %s", auth_err)
         return []
@@ -334,8 +334,7 @@ async def load_mcp_tools() -> list:
             "load_failed",
             "⚠️ 长桥 MCP 加载失败，已降级",
             f"连接 MCP 服务失败：{first_err}\n\n"
-            "当前会话没有长桥工具（行情/账户/交易全部不可用），"
-            "已降级到内置 yfinance 工具。行情为延迟数据，交易功能停用。",
+            "当前会话使用内置工具。长桥 SDK 仍会独立尝试连接，请核对实际数据来源。",
         )
         logger.error("Longbridge MCP load failed: %s", first_err)
         return []
@@ -413,7 +412,15 @@ def _read_only(mcp_tools: Optional[list], label: str) -> list:
     """
     if not mcp_tools:
         return []
-    kept = [t for t in mcp_tools if t.name not in MUTATING_MCP_TOOLS]
+    # A newly published MCP tool has no privileges until reviewed.
+    from src.agents.specialists import _ROLE_MCP_TOOLS
+    allowed = frozenset().union(*_ROLE_MCP_TOOLS.values(), {
+        "account_balance", "stock_positions", "fund_positions", "cash_flow",
+        "history_orders", "today_orders", "order_detail", "today_executions",
+        "history_executions", "watchlist", "screener_search", "deposits",
+        "withdrawals", "estimate_max_purchase_quantity",
+    })
+    kept = [t for t in mcp_tools if t.name in allowed and t.name not in MUTATING_MCP_TOOLS]
     dropped = len(mcp_tools) - len(kept)
     suspicious = [t.name for t in kept
                   if any(v in t.name.lower() for v in _MUTATING_VERBS)]
@@ -421,7 +428,7 @@ def _read_only(mcp_tools: Optional[list], label: str) -> list:
         logger.warning(
             "%s agent kept possibly-mutating tools — add them to "
             "MUTATING_MCP_TOOLS: %s", label, suspicious)
-    logger.info("%s agent tools: %d MCP (dropped %d mutating)", label, len(kept), dropped)
+    logger.info("%s agent tools: %d MCP (dropped %d unapproved)", label, len(kept), dropped)
     return kept
 
 

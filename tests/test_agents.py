@@ -57,13 +57,13 @@ def test_find_candidates_holdings_first_and_capped(monkeypatch):
         return [
             {"symbol": "0700.HK", "name": "TENCENT", "why": "活跃"},
             {"symbol": "NVDA", "name": "NVIDIA", "why": "活跃"},
-            {"symbol": "AAPL", "name": "APPLE", "why": "活跃"},
+            {"symbol": "9988.HK", "name": "TEST", "why": "活跃"},
         ]
 
     monkeypatch.setattr(scan, "_active", fake_active)
     got = asyncio.run(scan.find_candidates(
-        "HK", [{"symbol": "0700.HK", "name": "腾讯"}], limit=2))
-    assert [c["symbol"] for c in got] == ["0700.HK", "NVDA"]
+        "HK", [{"symbol": "NVDA.US"}, {"symbol": "700.HK", "name": "腾讯"}], limit=2))
+    assert [c["symbol"] for c in got] == ["0700.HK", "9988.HK"]
     assert got[0]["why"] == "当前持仓"
 
 
@@ -118,6 +118,10 @@ def test_pipeline_files_proposals_from_supervisor(monkeypatch, portfolio):
     async def fake_load_mcp():
         return []
 
+    async def fake_prefetch(candidates):
+        return {"0700.HK": {"quote": {"price": 100}}}
+
+    monkeypatch.setattr(pipeline, "_prefetch", fake_prefetch)
     monkeypatch.setattr(pipeline, "find_candidates", fake_candidates)
     monkeypatch.setattr(pipeline, "run_specialist", fake_specialist)
     monkeypatch.setattr(pipeline, "_supervise", fake_supervise)

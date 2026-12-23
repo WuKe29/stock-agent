@@ -18,17 +18,19 @@ async def find_candidates(market: str, holdings: list[dict], limit: int = 5) -> 
     seen: set[str] = set()
 
     for p in holdings or []:
-        sym = p.get("symbol")
-        if sym and sym not in seen:
+        sym = _to_yahoo(p.get("symbol") or "")
+        if not sym or (market == "HK") != sym.endswith(".HK"):
+            continue
+        if sym not in seen:
             seen.add(sym)
             out.append({"symbol": sym, "name": p.get("name") or sym, "why": "当前持仓"})
 
     if len(out) < limit:
         for item in await _active(market, limit):
-            sym = item.get("symbol")
-            if sym and sym not in seen:
+            sym = _to_yahoo(item.get("symbol") or "")
+            if sym and (market == "HK") == sym.endswith(".HK") and sym not in seen:
                 seen.add(sym)
-                out.append(item)
+                out.append(dict(item, symbol=sym))
             if len(out) >= limit:
                 break
     return out[:limit]
@@ -72,9 +74,9 @@ async def _active(market: str, limit: int) -> list[dict]:
 
 def _to_yahoo(sym: str) -> str:
     """Longbridge '700.HK' / 'NVDA.US' -> the project's Yahoo shape."""
-    s = sym.upper()
+    s = sym.strip().upper()
     if s.endswith(".HK"):
-        return s[:-3].zfill(4) + ".HK"
+        return s[:-3].lstrip("0").zfill(4) + ".HK"
     if s.endswith(".US"):
         return s[:-3]
-    return sym
+    return s

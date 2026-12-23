@@ -102,6 +102,27 @@ def to_lb_symbol(yahoo_symbol: str) -> Optional[str]:
 
 # ---------------------------------------------------------------- quotes
 
+def instrument_terms(symbol: str) -> dict:
+    """Fetch currency and lot size for the exact symbol from the quote SDK.
+
+    Do not guess currency from the exchange suffix or cache temporary failures.
+    """
+    code = to_lb_symbol(symbol)
+    if not code:
+        return {}
+    ctx = _lb_ctx()
+    if ctx is None:
+        return {}
+    try:
+        for info in ctx.static_info([code]):
+            if info.symbol == code:
+                return {"currency": str(info.currency or "").upper(),
+                        "lot_size": int(info.lot_size or 0)}
+    except Exception as exc:
+        logger.warning("instrument metadata unavailable for %s (%s)", code, type(exc).__name__)
+    return {}
+
+
 def get_quotes(symbols: list[str]) -> dict[str, dict]:
     """Batch real-time quotes keyed by the original Yahoo-format symbol.
     Longbridge supports up to 500 symbols per call; yfinance loops as fallback."""

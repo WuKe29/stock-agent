@@ -1,9 +1,4 @@
-"""The `propose_trade` tool used by scheduled runs.
-
-Scheduled analysis is handed this instead of `submit_order`: it can propose,
-but it cannot execute. A proposal only becomes an order after the owner
-confirms it, which keeps an autonomous run from ever moving money on its own.
-"""
+"""File proposals for chat or scheduled analysis. Only the executor submits."""
 
 import json
 from contextlib import contextmanager
@@ -110,15 +105,20 @@ def propose_trade(
         order_type: 'LO' (limit, default) or 'MO' (market).
         price: Limit price; required for LO. Defaults to last traded price.
     """
-    # Chat runs have no collecting box; the proposal still gets recorded, it
-    # just is not gathered for scheduled-delivery afterwards.
+    # Session identity always comes from the application, never tool arguments.
     box = _run.get()
     session = box["session"] if box is not None else "chat"
 
-    from src.datasource import get_info, get_quote
+    from src.datasource import get_info, get_quote, instrument_terms
     from src.tools.market_data import _normalize_symbol
 
     sym = _normalize_symbol(symbol)
+    raw = symbol.strip().upper()
+    if raw.isdigit():
+        raw += ".HK"
+    if proposals.symbol_key(raw) != proposals.symbol_key(sym):
+        return json.dumps({"error": "请先核对并使用准确的股票代码，提案不接受模糊匹配。"},
+                          ensure_ascii=False)
     side = side.lower()
     if side not in ("buy", "sell"):
         return json.dumps({"error": "side must be 'buy' or 'sell'"}, ensure_ascii=False)
@@ -149,7 +149,14 @@ def propose_trade(
         }, ensure_ascii=False)
 
     info = get_info(sym)
-    currency = (info.get("currency") or quote.get("currency") or "").upper()
+    terms = instrument_terms(sym)
+    currency = (terms.get("currency") or info.get("currency") or quote.get("currency") or "").upper()
+    if not currency or currency == "N/A":
+        return json.dumps({"error": f"{sym} 无法核实交易币种，未创建提案"}, ensure_ascii=False)
+    lot = terms.get("lot_size", 0)
+    if sym.endswith(".HK") and side == "buy" and lot > 0 and quantity % lot:
+        return json.dumps({"error": f"{sym} 每手 {lot} 股，请按整手数量创建买入提案"},
+                          ensure_ascii=False)
     notional = price * quantity
     if MAX_ORDER_VALUE and notional > MAX_ORDER_VALUE:
         return json.dumps({
@@ -186,11 +193,7 @@ def propose_trade(
     if box is not None:
         box["items"].append(p)
 
-    import os
-
-    base = (os.getenv("PUBLIC_BASE_URL", "")
-            or f"http://127.0.0.1:{os.getenv('PORT', '8000')}").rstrip("/")
-
+    # Never return a bearer token or actionable link to the model.
     return json.dumps({
         "recorded": True,
         "proposal_id": p["id"],
@@ -199,7 +202,7 @@ def propose_trade(
         "quantity": quantity,
         "price": price,
         "notional": round(notional, 2),
-        "confirm_url": f"{base}/confirm/{p['token']}",
+        "status": p["status"],
         "note": (
             "Awaiting the user's confirmation — nothing has been executed. "
             "Only an explicit confirm reaches the broker."

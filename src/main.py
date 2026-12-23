@@ -1,6 +1,7 @@
 """Interactive CLI for the stock analysis agent."""
 
 import asyncio
+import os
 import sys
 
 from rich.console import Console
@@ -73,7 +74,13 @@ async def run_interactive():
             console.print("[dim]Analyzing...[/dim]")
 
             try:
-                result = await agent.ainvoke({"messages": history})
+                from src.tools.propose import collecting
+                with collecting("chat") as receipts:
+                    result = await agent.ainvoke({"messages": history})
+                for proposal in receipts["items"]:
+                    base = f"http://127.0.0.1:{os.getenv('PORT', '8000')}"
+                    console.print(f"在本机仪表盘复核提案 #{proposal['id']} "
+                                  f"{base}/confirm/{proposal['token']}", markup=False)
                 messages = result["messages"]
                 ai_message = messages[-1]
                 response_text = ai_message.content

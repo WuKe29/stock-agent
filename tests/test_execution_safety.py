@@ -19,6 +19,8 @@ from tests.test_proposals import make
 def broker(monkeypatch, portfolio):
     portfolio(cash={"USD": 10000})
     monkeypatch.setattr(config, "TRADING_ENABLED", True)
+    monkeypatch.setattr(config, "TRADING_MODE", "paper")
+    monkeypatch.setattr("src.agent.account_channel", lambda: "lb_papertrading")
     monkeypatch.setattr(risk, "MAX_POSITION_PCT", 40)
     monkeypatch.setattr(risk, "MAX_TRADES_PER_DAY", 10)
     monkeypatch.setattr(risk, "MIN_CASH_RESERVE", "")

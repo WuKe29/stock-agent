@@ -32,7 +32,7 @@ docker compose up -d --build
 
 echo "▶ 等待健康检查…"
 for _ in $(seq 1 40); do
-  if curl -fsS --max-time 3 http://127.0.0.1:8000/api/status >/dev/null 2>&1; then
+  if curl -fsS --max-time 3 http://127.0.0.1:8000/healthz >/dev/null 2>&1; then
     echo "✅ 启动成功：http://<NAS-IP>:8000"
     echo "   看日志：docker compose logs -f --tail=80"
     exit 0

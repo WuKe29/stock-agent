@@ -254,6 +254,33 @@
   .chat-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
   .chat-head h2 { margin: 0; }
   .chat-clear { background: none; border: 1px solid var(--border); color: var(--muted); font-size: 12px; padding: 3px 10px; }
+  .trade-card {
+    align-self: flex-start; width: min(100%, 460px); background: var(--panel);
+    border: 1px solid #cedad9; border-radius: 14px; padding: 14px 16px;
+    box-shadow: var(--shadow); font-size: 13px; color: var(--text); flex: none;
+    overflow-wrap: anywhere;
+  }
+  .trade-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .trade-row strong { font-size: 15px; margin-right: auto; }
+  .trade-mode { border-radius: 5px; padding: 3px 7px; background: #e7f6f1; color: #096955; }
+  .trade-mode.live { background: #fff1e9; color: #a33b10; }
+  .trade-values { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 12px 0; }
+  .trade-values div { display: grid; gap: 4px; min-width: 25%; font-variant-numeric: tabular-nums; }
+  .trade-values span, .trade-note { font-size: 12px; line-height: 1.65; color: #576574; }
+  .trade-note { margin-top: 6px; }
+  .trade-row button { margin-top: 10px; padding: 8px 12px; font-size: 13px; background: #08775e; }
+  .trade-row button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); }
+  .trade-row button:disabled { opacity: .5; cursor: not-allowed; }
+  .trade-reason { line-height: 1.6; white-space: pre-wrap; }
+  .chat-input-row input { min-width: 0; }
+  .chat-input-row button { flex-shrink: 0; }
+  .chat-main .trade-note { margin: 4px 0 10px; }
+  @media(max-width: 540px) {
+    body { padding: 8px; }
+    .panel { padding: 12px; }
+    .msg { max-width: 92%; }
+    .trade-card { padding: 12px; }
+  }
 </style>
 </head>
 <body>
@@ -339,8 +366,9 @@
     </aside>
     <div class="chat-main">
       <div id="chat-messages"></div>
+      <div class="trade-note">聊天提案需逐笔确认，模拟盘也需确认。发送消息不会直接下单。</div>
       <div class="chat-input-row">
-        <input id="chat-input" placeholder="问我任何股票问题..." autocomplete="off">
+        <input id="chat-input" placeholder="查询行情、持仓，或输入标的、方向、股数和价格…" autocomplete="off">
         <button id="chat-send" onclick="sendChat()">发送</button>
       </div>
     </div>
@@ -348,7 +376,8 @@
 </div>
 
 <script>
-const chart = echarts.init(document.getElementById('chart'), null, {renderer: 'canvas'});
+const chart = window.echarts?.init(document.getElementById('chart'), null, {renderer: 'canvas'});
+if (!chart) document.getElementById('chart').textContent = '图表加载失败，仍可使用行情和对话功能。';
 let currentSymbol = '0700';
 let currentPeriod = '6mo';
 const UP = '#e5484d', DOWN = '#14a164';
@@ -388,10 +417,10 @@ function renderSuggest(results) {
   sgItems = results; sgIndex = -1;
   suggestBox.innerHTML = results.map((r, i) => `
     <div class="sg-item" data-i="${i}" onmousedown="pickSuggest(${i})">
-      <span class="sg-sym">${r.symbol}</span>
-      <span class="sg-zh">${r.name_zh || ''}</span>
-      <span class="sg-en">${r.name_en || ''}</span>
-      <span class="sg-mkt ${r.market}">${r.market}</span>
+      <span class="sg-sym">${esc(r.symbol)}</span>
+      <span class="sg-zh">${esc(r.name_zh || '')}</span>
+      <span class="sg-en">${esc(r.name_en || '')}</span>
+      <span class="sg-mkt ${esc(r.market)}">${esc(r.market)}</span>
     </div>`).join('');
   suggestBox.className = 'open';
 }
@@ -458,6 +487,7 @@ async function loadQuote(sym) {
 }
 
 async function loadKline(sym, period) {
+  if (!chart) return;
   chart.showLoading({textColor: '#7a828c', maskColor: 'rgba(247,248,250,0.8)'});
   try {
     const r = await fetch(`/api/kline/${encodeURIComponent(sym)}?period=${period}`);
@@ -574,14 +604,14 @@ function moversTable(rows, opts = {}) {
     ${rows.map(m => {
       const pct = m.change_pct;
       const pctTxt = pct == null ? '—'
-        : `<span class="${pct >= 0 ? 'up' : 'down'}">${pct >= 0 ? '+' : ''}${pct}%</span>`;
+        : `<span class="${pct >= 0 ? 'up' : 'down'}">${pct >= 0 ? '+' : ''}${esc(pct)}%</span>`;
       let last = pctTxt;
-      if (opts.reason && m.reason) last = `<span class="mv-reason">${m.reason}</span> ${pctTxt}`;
+      if (opts.reason && m.reason) last = `<span class="mv-reason">${esc(m.reason)}</span> ${pctTxt}`;
       // `balance` is already in the listing currency; the API labels its unit
       // as 万 but the value is raw — verified equal to the quote API's turnover.
       else if (opts.turnover && m.turnover != null) last = `${fmtBig(m.turnover)} ${pctTxt}`;
-      return `<tr class="clickable" onclick="quickLoad('${toQuery(m.symbol)}')">
-        <td>${m.symbol}<br><span class="mv-name">${m.name || ''}</span></td>
+      return `<tr class="clickable" data-symbol="${esc(toQuery(m.symbol))}" onclick="quickLoad(this.dataset.symbol)">
+        <td>${esc(m.symbol)}<br><span class="mv-name">${esc(m.name || '')}</span></td>
         <td style="text-align:right">${fmt(m.price, 3)}</td>
         <td style="text-align:right">${last}</td>
       </tr>`;
@@ -601,14 +631,14 @@ async function loadMovers() {
     if (seq !== mktSeq) return;
 
     if (mktBoard === 'watchlist') {
-      if (d.error) { el.innerHTML = `<div class="loading">${d.error}</div>`; return; }
+      if (d.error) { el.innerHTML = `<div class="loading">${esc(d.error)}</div>`; return; }
       const groups = (d.groups || []).length > 1
         ? `<div class="board-tabs">${d.groups.map(g =>
-            `<span class="${g === d.name ? 'active' : ''}" onclick="loadWatchlist('${g}')">${g}</span>`
+            `<span class="${g === d.name ? 'active' : ''}" data-group="${esc(g)}" onclick="loadWatchlist(this.dataset.group)">${esc(g)}</span>`
           ).join('')}</div>` : '';
       el.innerHTML = groups + moversTable(d.items || []);
     } else if (!(d.movers || []).length && d.note) {
-      el.innerHTML = `<div class="loading">${d.note}</div>`;
+      el.innerHTML = `<div class="loading">${esc(d.note)}</div>`;
     } else {
       el.innerHTML = moversTable(d.movers || [], {
         reason: mktBoard === 'anomaly',
@@ -629,7 +659,7 @@ async function loadWatchlist(group) {
     if (seq !== mktSeq) return;
     const groups = (d.groups || []).length > 1
       ? `<div class="board-tabs">${d.groups.map(g =>
-          `<span class="${g === d.name ? 'active' : ''}" onclick="loadWatchlist('${g}')">${g}</span>`
+          `<span class="${g === d.name ? 'active' : ''}" data-group="${esc(g)}" onclick="loadWatchlist(this.dataset.group)">${esc(g)}</span>`
         ).join('')}</div>` : '';
     el.innerHTML = groups + moversTable(d.items || []);
   } catch (e) {
@@ -643,7 +673,7 @@ async function loadPositions() {
   try {
     const r = await fetch('/api/positions');
     const d = await r.json();
-    if (d.error) { el.innerHTML = `<div class="loading">${d.error}</div>`; return; }
+    if (d.error) { el.innerHTML = `<div class="loading">${esc(d.error)}</div>`; return; }
     if (!d.positions.length) { el.innerHTML = '<div class="loading">暂无持仓</div>'; return; }
 
     const rows = d.positions.map(p => {
@@ -651,13 +681,13 @@ async function loadPositions() {
       const sign = (p.pnl || 0) >= 0 ? '+' : '';
       // "700.HK" -> quickLoad('700'), "AAPL.US" -> quickLoad('AAPL')
       const q = p.symbol.replace('.US', '').replace('.HK', '');
-      return `<tr class="clickable" onclick="quickLoad('${q}')">
-        <td title="${p.symbol}">${p.name || p.symbol}</td>
-        <td>${p.quantity}</td>
+      return `<tr class="clickable" data-symbol="${esc(q)}" onclick="quickLoad(this.dataset.symbol)">
+        <td title="${esc(p.symbol)}">${esc(p.name || p.symbol)}</td>
+        <td>${esc(p.quantity)}</td>
         <td>${fmt(p.cost_price, 3)}</td>
         <td>${fmt(p.price, 3)}</td>
         <td class="${cls}">${p.pnl != null ? sign + fmt(p.pnl) : '—'}<br>
-            <span style="font-size:11px">${p.pnl_pct != null ? sign + p.pnl_pct + '%' : ''}</span></td>
+            <span style="font-size:11px">${p.pnl_pct != null ? sign + esc(p.pnl_pct) + '%' : ''}</span></td>
       </tr>`;
     }).join('');
 
@@ -665,7 +695,7 @@ async function loadPositions() {
       const cls = t.pnl >= 0 ? 'up' : 'down';
       const sign = t.pnl >= 0 ? '+' : '';
       return `<tr style="font-weight:600">
-        <td>合计 (${cur})</td><td></td><td></td>
+        <td>合计 (${esc(cur)})</td><td></td><td></td>
         <td>${fmtBig(t.market_value)}</td>
         <td class="${cls}">${sign}${fmt(t.pnl)}</td>
       </tr>`;
@@ -708,7 +738,7 @@ document.getElementById('period-tabs').addEventListener('click', e => {
     loadKline(currentSymbol, currentPeriod);
   }
 });
-window.addEventListener('resize', () => chart.resize());
+window.addEventListener('resize', () => chart?.resize());
 
 // ---------- price refresh ----------
 function refreshQuote() { loadQuote(currentSymbol); }
@@ -747,8 +777,7 @@ const TOOL_NAMES = {
   get_account_info: '查询账户余额', get_stock_positions: '查询持仓',
   get_fund_positions: '查询基金持仓', get_today_orders: '查询今日订单',
   get_order_history: '查询历史订单', get_order_detail: '查询订单详情',
-  estimate_buy_quantity: '估算可买数量', submit_order: '提交订单',
-  cancel_order: '撤销订单',
+  estimate_buy_quantity: '估算可买数量', propose_trade: '校验并记录提案',
 };
 
 function addMsg(cls, text) {
@@ -767,10 +796,93 @@ function renderAI(div, text) {
   chatBox.scrollTop = chatBox.scrollHeight;
 }
 
+const tradeStates = {
+  pending: '待确认', approved: '复核中', submitting: '提交中或待核对', executed: '已下单 · 待核对成交',
+  rejected: '已忽略', expired: '已过期', failed: '未执行',
+};
+function tradeCard(p, conversation, previous = null, message = '') {
+  const card = document.createElement('section');
+  card.className = 'trade-card';
+  card.dataset.proposalId = p.id;
+  const el = (tag, parent, content = '', cls = '') => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    node.textContent = content;
+    parent.appendChild(node);
+    return node;
+  };
+  const mode = {paper: '模拟盘', live: '实盘'}[p.mode] || '账户未核实';
+  const side = p.side === 'buy' ? '买入' : '卖出';
+  const price = p.order_type === 'MO' ? '市价（参考 ' + p.price + '）' : '限价 ' + p.price;
+  const title = el('div', card, '', 'trade-row');
+  el('span', title, mode, 'trade-mode ' + p.mode);
+  el('strong', title, side + ' ' + p.symbol);
+  const status = el('span', title, tradeStates[p.status] || p.status);
+  if (p.name && p.name !== p.symbol) el('div', card, p.name, 'trade-note');
+  if (p.closed_at) status.textContent = p.filled_at ? '订单已结束 · 有成交' : '订单已结束 · 无成交';
+  else if (p.filled_at) status.textContent = '已有成交 · 未结束';
+  const values = el('div', card, '', 'trade-values');
+  const money = fmt(p.price * p.quantity) + ' ' + (p.currency || '');
+  for (const [k,v] of [['股数', p.quantity], ['委托价格', price], ['估算金额', money]]) {
+    const group = el('div', values);
+    el('span', group, k);
+    el('b', group, v);
+  }
+  el('div', card, p.reason || '', 'trade-reason');
+  el('div', card, '#' + p.id + ' · ' + (p.order_id ? '订单号 ' + p.order_id :
+    '有效至 ' + new Date(p.expires_at).toLocaleString()), 'trade-note');
+  const note = el('div', card, message, 'trade-note');
+  note.setAttribute('role', 'status');
+  if (p.approval && p.status === 'pending') {
+    const buttons = el('div', card, '', 'trade-row');
+    const approve = el('button', buttons, '复核并确认');
+    const reject = el('button', buttons, '忽略', 'secondary');
+    if (!p.executable) {
+      approve.disabled = true;
+      note.textContent = '交易已关闭或账户未通过校验。';
+    }
+    const checkExpiry = () => {
+      if (!card.isConnected) return;
+      const left = Date.parse(p.expires_at) - Date.now();
+      if (left > 0) return setTimeout(checkExpiry, Math.min(30000, left));
+      buttons.remove();
+      status.textContent = '已过期';
+    };
+    setTimeout(checkExpiry, 0);
+    async function decide(action) {
+      if (!card.isConnected || currentConv !== conversation) return;
+      if (action === 'confirm' && !window.confirm(
+        mode + ' · 确认提交委托 #' + p.id + '？\n' + side + ' ' + p.symbol + ' × ' +
+        p.quantity + ' 股，' + price + '，估算 ' + money + '。\n' +
+        (p.order_type === 'MO' ? '市价单的实际成交价可能不同。' : '') +
+        (p.mode === 'live' ? '将提交真实订单。' : '仅提交至模拟账户。'))) return;
+      approve.disabled = reject.disabled = true;
+      note.textContent = '正在处理，请勿重复提交…';
+      try {
+        const r = await fetch('/api/conversations/' + conversation + '/proposals/' + p.id, {
+          method: 'POST', headers: {'Content-Type': 'application/json', 'X-Trade-Review': '1'},
+          body: JSON.stringify({action, mode: p.mode, approval: p.approval}),
+        });
+        const data = await r.json();
+        if (!r.ok) { note.textContent = data.detail || '请刷新对话核对状态'; return; }
+        tradeCard(data.proposal, conversation, card, data.message);
+        if (data.proposal.status === 'executed') loadPositions();
+      } catch {
+        note.textContent = '未收到确认结果。请刷新对话并核对订单，勿重复提交。';
+      }
+    }
+    approve.onclick = () => decide('confirm');
+    reject.onclick = () => decide('reject');
+  }
+  if (previous) previous.replaceWith(card);
+  else { chatBox.appendChild(card); chatBox.scrollTop = chatBox.scrollHeight; }
+}
+
 async function sendChat() {
   const msg = chatInput.value.trim();
   if (!msg || chatSend.disabled) return;
   chatInput.value = '';
+  ++openSeq;
   chatSend.disabled = true;
   addMsg('user', msg);
   let statusDiv = addMsg('status', '思考中...');
@@ -782,6 +894,7 @@ async function sendChat() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({message: msg, conversation_id: currentConv || null}),
     });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -800,6 +913,12 @@ async function sendChat() {
           if (ev.new) loadConversations();   // a new thread joins the rail
         } else if (ev.type === 'tool') {
           statusDiv.textContent = `🔧 ${TOOL_NAMES[ev.name] || ev.name}...`;
+        } else if (ev.type === 'tool_end') {
+          statusDiv.textContent = '整理结果中…';
+        } else if (ev.type === 'proposal') {
+          tradeCard(ev.proposal, currentConv);
+        } else if (ev.type === 'proposal_error') {
+          addMsg('err', '提案未创建 · ' + ev.text);
         } else if (ev.type === 'token') {
           if (!aiDiv) { statusDiv.remove(); aiDiv = addMsg('ai', ''); }
           aiText += ev.text;
@@ -822,7 +941,7 @@ async function sendChat() {
 }
 
 // ---------- conversation history ----------
-const WELCOME = '你好！我是股票分析助手，可以帮你分析个股、对比标的、解读技术指标、查询你的长桥账户持仓，并给出买卖建议。试试问我：\n\n· 腾讯现在能买吗？\n· 对比一下英伟达和AMD\n· 查一下我的持仓和账户余额\n· 港股今天哪些股票值得关注？';
+const WELCOME = '我可以查询持仓、行情和新闻，也能按你的指令创建交易提案。\n\n请写明股票代码、买卖方向、股数和限价或市价。核对提案卡片后再确认，也可以忽略。';
 
 function showWelcome() {
   chatBox.innerHTML = '';
@@ -830,6 +949,8 @@ function showWelcome() {
 }
 
 function newChat() {
+  if (chatSend.disabled) return;
+  ++openSeq;
   currentConv = 0;             // the next message opens a fresh thread
   showWelcome();
   markActive();
@@ -866,17 +987,22 @@ function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
+let openSeq = 0;
 async function openConversation(id) {
+  if (chatSend.disabled) return;
+  const seq = ++openSeq;
   try {
     const r = await fetch(`/api/conversations/${id}`);
     if (!r.ok) throw new Error('not found');
     const d = await r.json();
+    if (seq !== openSeq || chatSend.disabled) return;
     currentConv = id;
     chatBox.innerHTML = '';
     for (const m of d.messages) {
       if (m.role === 'assistant') renderAI(addMsg('ai', ''), m.content);
       else addMsg('user', m.content);
     }
+    for (const proposal of d.proposals || []) tradeCard(proposal, id);
     chatBox.scrollTop = chatBox.scrollHeight;
     markActive();
   } catch (e) {
@@ -885,6 +1011,7 @@ async function openConversation(id) {
 }
 
 async function deleteConversation(id) {
+  if (chatSend.disabled) return;
   if (!confirm('删除这条对话记录？此操作不可恢复。')) return;
   try {
     const r = await fetch(`/api/conversations/${id}`, {method: 'DELETE'});

@@ -21,7 +21,7 @@ def test_mutating_tools_are_never_given_to_agents():
 
     mcp = [Tool(n) for n in (
         "quote", "stock_positions", "submit_order",
-        "cancel_order", "replace_order", "dca_create",
+        "cancel_order", "replace_order", "dca_create", "unknown_mcp_tool",
     )]
     kept = {t.name for t in _read_only(mcp, "test")}
     assert kept == {"quote", "stock_positions"}
@@ -64,7 +64,8 @@ def test_propose_trade_works_in_chat_without_a_scheduled_run(monkeypatch, portfo
         "reason": "test", "price": 10.0,
     }))
     assert out["recorded"] is True
-    assert "/confirm/" in out["confirm_url"]
+    assert "confirm_url" not in out
+    assert proposals.list_recent(1)[0]["token"] not in json.dumps(out)
 
     latest = proposals.list_recent(1)[0]
     assert latest["session"] == "chat"
