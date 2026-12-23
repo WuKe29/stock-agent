@@ -32,10 +32,10 @@
   <text class="lane" x="48" y="180">多 AGENT 管道</text>
 
   <rect class="code box" x="48" y="194" width="200" height="140" rx="10"/>
-  <text class="t" x="64" y="218">① scan（代码）</text>
-  <text class="s" x="64" y="240">持仓 + 成交活跃榜</text>
-  <text class="s" x="64" y="258">候选上限可配置</text>
-  <text class="s" x="64" y="286">去重 · 上限 · 可复现</text>
+  <text class="t" x="64" y="218">① 固定扫描 / Agent 选股</text>
+  <text class="s" x="64" y="240">持仓与榜单按市场去重</text>
+  <text class="s" x="64" y="258">动态模式最多 24 行初筛</text>
+  <text class="s" x="64" y="286">模型只选编号 · 可跳过</text>
 
   <line class="edge" x1="248" y1="264" x2="264" y2="264"/>
 
@@ -51,7 +51,7 @@
   <text class="t" x="496" y="218">③ analyse（LLM × 3）</text>
   <text class="s" x="496" y="240">技术 / 基本面 / 新闻</text>
   <text class="s" x="496" y="258">并行 specialist</text>
-  <text class="s" x="496" y="286">各自独立工具集 · 只读</text>
+  <text class="s" x="496" y="286">动态模式每人只读一轮预取数据</text>
 
   <line class="edge" x1="680" y1="264" x2="696" y2="264"/>
 

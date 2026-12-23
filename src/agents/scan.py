@@ -1,9 +1,4 @@
-"""Deterministic candidate scan: code, not an agent.
-
-The specialists should be deciding *about* instruments, not deciding which
-instruments exist. Selection is code — cheap, reproducible and bounded, unlike
-an LLM choosing the universe.
-"""
+"""Original holdings-first scanner and symbol normalization shared by both modes."""
 
 import asyncio
 import json

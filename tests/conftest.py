@@ -16,7 +16,9 @@ def isolated_dbs(tmp_path, monkeypatch):
     Autouse: a test that accidentally wrote to the real proposal database
     could file or expire a live trade proposal.
     """
-    from src import conversations, datasource, memory, observability, proposals, usage
+    from src import config, conversations, datasource, memory, observability, proposals, usage
+
+    monkeypatch.setattr(config, "SCAN_MODE", "fixed")
 
     # Never initialize a developer's SDK connections in the offline suite.
     monkeypatch.setattr(datasource, "_lb_ctx", lambda: None)

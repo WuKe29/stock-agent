@@ -1,7 +1,7 @@
 """Multi-agent session: code scans, specialists reason, the supervisor decides.
 
 The split is deliberate:
-    scan      -> code     (cheap, reproducible, bounded universe)
+    scan      -> fixed or one model call on a bounded shortlist
     analysis  -> 3 LLM agents in parallel (the actual multi-agent part)
     decision  -> 1 supervisor LLM (commits to a JSON action list)
     risk/file -> code     (caps + proposal store; never an agent)
@@ -14,8 +14,9 @@ import asyncio
 import json
 import logging
 
-from src import memory, risk, proposals
+from src import config, memory, risk, proposals
 from src.agents.scan import find_candidates
+from src.agents.selection import select_candidates
 from src.agents.specialists import run_specialist
 from src.config import (
     MAX_ORDER_VALUE,
@@ -124,7 +125,12 @@ async def _supervise(market: str, phase: str, context: str,
         "仅使用候选代码，不可依据历史结论推断当前信号；数量符合一手/整股规则；"
         f"单笔金额不要超过 {MAX_ORDER_VALUE:g}；不要重复近期已提出或已否掉的建议。"
     )
-    llm = create_llm(model_name=MODEL_SUPERVISOR or None)
+    if config.SCAN_MODE == "agent":
+        if len(prompt) > 16000:
+            return {"over_budget": True}, 0, 0
+        llm = create_llm(model_name=MODEL_SUPERVISOR or None, max_tokens=4096, max_retries=0, deepseek_effort="low")
+    else:
+        llm = create_llm(model_name=MODEL_SUPERVISOR or None)
     resp = await asyncio.wait_for(llm.ainvoke(prompt), timeout=MULTI_AGENT_TIMEOUT)
     text = resp.content if isinstance(resp.content, str) else str(resp.content)
     decision = _parse_decision(text)
@@ -173,6 +179,13 @@ async def _prefetch(candidates: list[dict]) -> dict:
     return out
 
 
+def _valid_quote(data, symbol):
+    quote = (data.get(symbol) or {}).get("quote")
+    return (isinstance(quote, dict) and isinstance(quote.get("symbol", symbol), str)
+            and proposals.symbol_key(quote.get("symbol", symbol)) == proposals.symbol_key(symbol)
+            and risk.positive(quote.get("price")))
+
+
 def _data_text(role: str, candidates: list[dict], data: dict) -> str:
     keys = _ROLE_DATA_KEYS.get(role, ())
     parts = []
@@ -183,9 +196,18 @@ def _data_text(role: str, candidates: list[dict], data: dict) -> str:
         for k in keys:
             v = row.get(k)
             if v is not None:
+                if config.SCAN_MODE == "agent" and isinstance(v, dict):
+                    if k == "news" and "news" in v:
+                        v = [{field: str(article.get(field) or "")[:120]
+                              for field in ("title", "publisher", "published")}
+                             for article in v["news"][:4] if isinstance(article, dict)]
+                    elif k == "quote":
+                        v = {field: v[field] for field in (
+                            "symbol", "price", "currency", "change_pct", "volume",
+                            "previous_close", "data_source", "error") if field in v}
                 chunks.append(f"{k}: {json.dumps(v, ensure_ascii=False)[:1500]}")
         parts.append(f"#### {sym}\n" + "\n".join(chunks))
-    return "已抓取的数据（优先使用，避免重复调用工具）：\n" + "\n\n".join(parts)
+    return "已抓取的数据（缺失值请明确指出）：\n" + "\n\n".join(parts)
 
 
 async def run_multi_agent_session(market: str, phase: str, port: dict,
@@ -211,49 +233,76 @@ async def run_multi_agent_session(market: str, phase: str, port: dict,
     context += f"\n交易所时间：{now.isoformat(timespec='minutes')}\n{SESSION_BRIEF[phase]}"
     context += "\n分币种可用资金：" + json.dumps(
         [b.get("available", []) for b in balances], ensure_ascii=False)
+    bounded = config.SCAN_MODE == "agent"
+    scan = diag["scan"] = {"mode": config.SCAN_MODE}
+    tin = tout = 0
     try:
-        candidates = await find_candidates(market, holdings, MULTI_AGENT_MAX_CANDIDATES)
+        if bounded:
+            candidates = await select_candidates(market, phase, holdings, MULTI_AGENT_MAX_CANDIDATES, scan)
+            tin, tout = scan["input_tokens"], scan["output_tokens"]
+        elif config.SCAN_MODE == "fixed":
+            candidates = await find_candidates(market, holdings, MULTI_AGENT_MAX_CANDIDATES)
+        else:
+            raise ValueError("unknown SCAN_MODE")
     except Exception as e:
         logger.warning("candidate scan failed: %s", e)
         diag["outcome"] = "scan_error"
         return "候选扫描失败，请检查数据源。", [], 0, 0
     if not candidates:
+        if scan.get("status") == "skip":
+            diag["outcome"] = "scan_skip"
+            return f"扫描 {scan['pool_size']} 个标的，本轮跳过深度分析。{scan['reason']}", [], tin, tout
+        if scan.get("status") == "unavailable":
+            diag["outcome"] = "scan_error"
+            return "选股模型超时或输出无效，未引入新标的。", [], tin, tout
         diag["outcome"] = "no_candidates"
-        return "本次扫描没有找到可分析的标的，请检查市场数据。", [], 0, 0
+        return "本次扫描没有找到可分析的标的，请检查市场数据。", [], tin, tout
     diag["candidates"] = [c["symbol"] for c in candidates]
     context += "\n本轮候选：" + "、".join(diag["candidates"])
 
     logger.info("multi-agent: candidates=%s", [c["symbol"] for c in candidates])
-    try:
-        mcp_tools = await load_mcp_tools()
-    except Exception as e:
-        logger.warning("MCP tools unavailable for specialists: %s", e)
-        mcp_tools = []
-
-    diag["mcp_available"] = bool(mcp_tools)
+    mcp_tools = []
+    if not bounded:
+        try:
+            mcp_tools = await load_mcp_tools()
+        except Exception as e:
+            logger.warning("MCP tools unavailable for specialists: %s", e)
+        diag["mcp_available"] = bool(mcp_tools)
+    diag["analysis_mode"] = "prefetched" if bounded else "react"
+    diag["role_usage"] = {}
     data = await _prefetch(candidates)
     diag["data_errors"] = [
         f"{symbol}/{key}" for symbol, fields in data.items()
         for key, value in fields.items() if isinstance(value, dict) and value.get("error")
     ]
 
+    if bounded and not any(_valid_quote(data, sym) for sym in diag["candidates"]):
+        diag["outcome"] = "no_quotes"
+        return "入选标的均缺少与代码匹配的有效报价，跳过分析与决策。", [], tin, tout
+
+    # The supervisor keeps full portfolio and risk context. Analysts only need
+    # exchange time, task, and their own lens on the shortlisted instruments.
+    brief = (f"{market} {now.isoformat(timespec='minutes')} {SESSION_BRIEF[phase]}"
+             if bounded else context)
     raw = await asyncio.gather(
         *[_run_role(role, candidates,
-                    context + "\n\n" + _data_text(role, candidates, data),
+                    brief + "\n\n" + _data_text(role, candidates, data),
                     mcp_tools)
           for role in _ROLES],
         return_exceptions=True,
     )
-    texts, tin, tout = {}, 0, 0
+    texts = {}
     for role, item in zip(_ROLES, raw):
-        if isinstance(item, BaseException) or not item.get("text", "").strip():
+        if isinstance(item, dict):
+            a, b = _usage_of(item.get("result"))
+            tin += a
+            tout += b
+            diag["role_usage"][role] = {"input_tokens": a, "output_tokens": b}
+        if not isinstance(item, dict) or not item.get("text", "").strip():
             diag["missing_roles"].append(role)
             logger.warning("specialist %s unavailable (%s)", role, type(item).__name__)
             continue
         texts[role] = item["text"]
-        a, b = _usage_of(item["result"])
-        tin += a
-        tout += b
         diag["tool_calls"] += sum(len(getattr(m, "tool_calls", []) or [])
                                   for m in item["result"].get("messages", []))
 
@@ -263,10 +312,20 @@ async def run_multi_agent_session(market: str, phase: str, port: dict,
     # Give the supervisor direct access to price, currency and sizing facts.
     # Analysts are asked not to recommend quantities and may omit the lot size.
     for symbol in diag["candidates"]:
-        q = data.get(symbol, {}).get("quote") or {}
+        q = data[symbol]["quote"] if _valid_quote(data, symbol) else {}
         terms = {k: q.get(k) for k in ("price", "currency", "lot_size", "data_source")}
         context += f"\n{symbol} 报价及交易单位：" + json.dumps(terms, ensure_ascii=False)
-    decision, dtin, dtout = await _supervise(market, phase, context, texts, holdings)
+    try:
+        decision, dtin, dtout = await _supervise(market, phase, context, texts, holdings)
+    except Exception as exc:
+        if not bounded:
+            raise
+        diag.update(outcome="supervisor_error", supervisor_error=type(exc).__name__)
+        return "主管模型调用失败，已跳过本轮决策。", [], tin, tout
+    diag["role_usage"]["supervisor"] = {"input_tokens": dtin, "output_tokens": dtout}
+    if decision.get("over_budget"):
+        diag["outcome"] = "over_budget"
+        return "主管输入超过长度上限，已跳过决策，未截断账户或风控数据。", [], tin, tout
     tin += dtin
     tout += dtout
     if decision.get("invalid"):
@@ -285,9 +344,7 @@ async def run_multi_agent_session(market: str, phase: str, port: dict,
                 if not symbol:
                     diag["rejected"].append("标的不在本轮候选内")
                     continue
-                quote = data.get(symbol, {}).get("quote") or {}
-                if (proposals.symbol_key(quote.get("symbol", symbol)) != proposals.symbol_key(symbol)
-                        or not risk.positive(quote.get("price"))):
+                if not _valid_quote(data, symbol):
                     diag["rejected"].append(f"{symbol} 缺少有效报价")
                     continue
                 if not isinstance(action.get("reason"), str) or not action["reason"].strip():
@@ -310,6 +367,15 @@ async def run_multi_agent_session(market: str, phase: str, port: dict,
     diag["outcome"] = ("partial" if items else "rejected") if diag["rejected"] else (
         "filed" if items else "hold")
     summary = decision["summary"]
+    if bounded:
+        picked = "、".join(diag["candidates"])
+        summary += f"\n扫描 {scan['pool_size']} 个标的 → 深研 {picked}"
+        if scan["status"] == "holdings_only":
+            summary += "（选股模型异常，仅复核持仓）"
+        else:
+            summary += f"\n筛选依据：{scan['reason']}"
+            if scan.get("holding_added"):
+                summary += "（程序补入持仓复核）"
     if diag["missing_roles"]:
         summary += "\n分析缺失：" + "、".join(diag["missing_roles"])
     if diag["rejected"]:

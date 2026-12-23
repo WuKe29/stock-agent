@@ -343,7 +343,9 @@ async def load_mcp_tools() -> list:
     return tools
 
 
-def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None):
+def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None,
+               *, max_tokens: int = 8192, max_retries: int = 2,
+               deepseek_effort: Optional[str] = None):
     """Create the chat model for the configured provider.
 
     Providers: anthropic (default), deepseek, openai-compatible (any endpoint
@@ -357,17 +359,23 @@ def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None)
         if not ANTHROPIC_API_KEY:
             raise ValueError("MODEL_PROVIDER=anthropic requires ANTHROPIC_API_KEY in .env")
         from langchain_anthropic import ChatAnthropic
-        return ChatAnthropic(model=model, api_key=ANTHROPIC_API_KEY, max_tokens=8192)
+        return ChatAnthropic(model=model, api_key=ANTHROPIC_API_KEY, max_tokens=max_tokens,
+                             max_retries=max_retries)
 
     if provider == "deepseek":
         if not DEEPSEEK_API_KEY:
             raise ValueError("MODEL_PROVIDER=deepseek requires DEEPSEEK_API_KEY in .env")
         from langchain_openai import ChatOpenAI
+        # ChatOpenAI renames max_tokens to max_completion_tokens. For budgeted
+        # DeepSeek calls send the provider's documented field via extra_body.
+        options = ({"extra_body": {"max_tokens": max_tokens, "reasoning_effort": deepseek_effort}}
+                   if deepseek_effort else {"max_tokens": max_tokens})
         return ChatOpenAI(
             model=model,
             api_key=DEEPSEEK_API_KEY,
             base_url="https://api.deepseek.com",
-            max_tokens=8192,
+            **options,
+            max_retries=max_retries,
             stream_usage=True,   # usage_metadata on the final stream chunk
         )
 
@@ -381,7 +389,8 @@ def create_llm(provider: Optional[str] = None, model_name: Optional[str] = None)
             model=model,
             api_key=OPENAI_API_KEY or "not-needed",
             base_url=OPENAI_BASE_URL,
-            max_tokens=8192,
+            max_tokens=max_tokens,
+            max_retries=max_retries,
             stream_usage=True,
         )
 

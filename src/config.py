@@ -137,6 +137,9 @@ MULTI_AGENT_MAX_CANDIDATES = int(os.getenv("MULTI_AGENT_MAX_CANDIDATES", "3"))
 # Per-role model overrides. Empty falls back to MODEL_NAME. Analysts can run on
 # a cheap model; the supervisor commits money and should use the stronger one.
 MODEL_ANALYST = os.getenv("MODEL_ANALYST", "")
+# Opt in explicitly. The existing deployment may automatically execute paper orders.
+SCAN_MODE = os.getenv("SCAN_MODE", "fixed").strip().lower()
+MODEL_SCANNER = os.getenv("MODEL_SCANNER", "") or MODEL_ANALYST
 MODEL_SUPERVISOR = os.getenv("MODEL_SUPERVISOR", "")
 # Per-call timeout (seconds) for a specialist or supervisor run.
 MULTI_AGENT_TIMEOUT = int(os.getenv("MULTI_AGENT_TIMEOUT", "180"))

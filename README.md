@@ -83,6 +83,29 @@ NOTIFY_ALERT=telegram,email
 
 **模拟盘执行开关**。允许提交委托需要 `TRADING_ENABLED=true`。只有 `TRADING_MODE=paper`、`AUTO_CONFIRM_PAPER=true` 且 SDK 令牌的账户通道为 `lb_papertrading` 时，后台才会轮询符合条件的定时提案。手动触发定时分析也会走这条路径。需要完全关闭提交时使用 `TRADING_ENABLED=false`。修改配置后重启。
 
+## 让 Agent 选出值得深研的标的
+
+两种模式都只影响多 Agent 定时研究。已有部署继续使用 `fixed`。要启用动态筛选，在 `.env` 中设置以下三项，重启后在 `GET /api/scheduler` 核对 `scan_mode` 为 `agent`。
+
+```dotenv
+MULTI_AGENT_ENABLED=true
+SCAN_MODE=agent
+MULTI_AGENT_MAX_CANDIDATES=3
+```
+
+| 阶段 | `fixed` | `agent` |
+| --- | --- | --- |
+| 候选来源 | 持仓优先，成交活跃榜补足 | 合并本市场持仓、成交额榜、涨幅榜、跌幅榜与异动榜 |
+| 选择权 | 按固定顺序取前几名 | 模型从最多 24 行中选择编号，可以少选或空选。有持仓时至少复核一只 |
+| 深度分析 | 三位分析员可继续调用只读工具 | 程序统一预取数据，三位分析员并行各读一轮，不能自行追加工具调用 |
+| 成本跟踪 | 全轮用量 | 选股、各分析角色、主管及全轮用量 |
+
+例如，同一只股票今天既上了成交额榜，又出现在异动榜，它只占一行。模型看到两个排名、涨跌幅、成交额、持仓盈亏和近几轮出现次数。没有新的研究重点且空仓时，可跳过三位分析员和主管。选股模型超时或编号无效时只复核已有持仓。榜单无数据且没有持仓时跳过本轮。独立止损止盈规则仍单独运行。
+
+**成本边界**。动态模式的深研数量可设为 1 到 5。选股使用 `MODEL_SCANNER`，未设置时沿用 `MODEL_ANALYST`，再回退到默认模型。完整一轮最多 5 次模型调用，选股、每位分析员、主管请求的输出上限分别为 1,536、2,048 和 4,096 tokens。输入另计，实际费用以服务商账单为准。选股最多 2,400 个输入字符，主管输入超过 16,000 字符时整轮跳过模型决策。聊天工具和确认方式不变。
+
+**观察效果**。在 `/api/observability` 对比同市场、同时段的候选覆盖、输入和输出用量、延迟及数据缺失。`diagnostics.scan` 记录选择理由、来源排名和选股用量，`role_usage` 分开记录后续角色。上游未返回用量或调用超时时，统计可能偏低。新模式依赖长桥 MCP 榜单，遇到外部数据缺失时，分析员只能说明局限。原有模拟盘自动执行开关仍适用，首次对照测试可设置 `TRADING_ENABLED=false` 阻止提交。
+
 ## 为什么一直观望
 
 先看 `GET /api/scheduler` 的 `jobs` 和 `overdue`，再看 `GET /api/observability` 中最近一轮的 `diagnostics`。多 Agent 简报会显示候选数、有效分析数、模型动作数和实际记录数。下面是示例，不代表真实交易。
@@ -95,7 +118,10 @@ NOTIFY_ALERT=telegram,email
 | --- | --- |
 | `scheduler:*` 及 `missed` | 任务错过执行窗口。检查电脑休眠、进程和系统时间 |
 | `account_unavailable` | 持仓或资金读取失败。先检查 SDK 连接与账户 |
-| `scan_error` / `no_candidates` | 扫描失败或没有候选。检查行情源和市场配置 |
+| `scan_error` / `no_candidates` | 扫描失败或没有候选。检查扫描配置、模型响应和榜单可用性 |
+| `scan_skip` | 选股模型主动空选，未进入深度分析 |
+| `no_quotes` | 入选标的都没有有效且代码匹配的报价 |
+| `supervisor_error` / `over_budget` | 主管调用失败或输入过长，已跳过模型决策 |
 | `no_analysts` / `invalid_response` | 没有可用分析或主管输出异常。查看角色超时、模型配置和返回格式 |
 | `hold` | 模型明确返回空动作。结合摘要、`missing_roles` 和 `data_errors` 了解依据 |
 | `rejected` / `partial` | 全部或部分动作未通过。查看 `rejected` 中的逐项原因 |

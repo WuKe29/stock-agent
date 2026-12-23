@@ -25,6 +25,7 @@ from src.logging_setup import configure as configure_logging
 configure_logging()
 
 from src import conversations, proposals
+from src.market_boards import anomaly_board, rounded, screener_board
 from src.tools.market_data import _normalize_symbol
 from src.tools.symbols import search_symbols
 
@@ -288,100 +289,10 @@ async def api_movers(
     """
     market = market.upper()
     if board == "anomaly":
-        rows, note = await _anomaly_board(market)
+        rows, note = await anomaly_board(market)
         return {"market": market, "board": board, "movers": rows, "note": note}
     return {"market": market, "board": board,
-            "movers": await _screener_board(market, board)}
-
-
-# Minimum market cap (亿) to keep penny stocks from owning every leaderboard:
-# a HK$20m shell doubling on one trade is noise, not a signal.
-_MIN_MARKET_CAP = {"HK": "20", "US": "50", "CN": "20", "SG": "5"}
-
-_BOARDS = {
-    "gainers": ("prevchg", "desc"),
-    "losers": ("prevchg", "asc"),
-    "active": ("balance", "desc"),      # turnover
-}
-
-
-async def _screener_board(market: str, board: str) -> list[dict]:
-    from src import mcp_call
-
-    sort_key, order = _BOARDS.get(board, _BOARDS["gainers"])
-    data = await mcp_call.call("screener_search", {
-        "market": market,
-        "conditions": [{"key": "marketcap", "min": _MIN_MARKET_CAP.get(market, "20")}],
-        "sort_by_key": sort_key,
-        "sort_order": order,
-        # `prevclose` is the screener's current price despite the name; `la` is
-        # the debt-to-asset ratio, not a price. Verified against /api/quote.
-        "extra_returns": ["prevchg", "prevclose", "balance"],
-        "page": 0,
-        "size": 15,
-    })
-    if not data:
-        return []
-
-    rows = []
-    for item in data.get("items", []):
-        vals = {i["key"]: i.get("value") for i in item.get("indicators", [])}
-        rows.append({
-            "symbol": item.get("symbol"),
-            "name": item.get("name"),
-            "price": _num(vals.get("prevclose")),
-            "change_pct": _round(_num(vals.get("prevchg")), 2),
-            # `balance` is raw listing currency; its declared unit (万) is wrong.
-            "turnover": _num(vals.get("balance")),
-        })
-    return rows
-
-
-async def _anomaly_board(market: str) -> tuple[list[dict], str]:
-    """Stocks moving beyond their own 20-day volatility, with the reason given.
-
-    Returns (rows, note). The upstream feed ignores the market argument and
-    reports whichever exchange is currently trading, so filtering to the
-    requested market legitimately yields nothing while it is closed — the note
-    says so rather than leaving an unexplained empty panel.
-    """
-    from src import mcp_call
-
-    data = await mcp_call.call("top_movers", {"market": market})
-    if not data:
-        return [], "异动数据暂时取不到"
-
-    rows, other = [], 0
-    for ev in data.get("events", []):
-        s = ev.get("stock") or {}
-        if s.get("market") and s["market"].upper() != market:
-            other += 1
-            continue
-        rows.append({
-            "symbol": s.get("symbol"),
-            "name": s.get("name"),
-            "price": _num(s.get("last_done")),
-            # `change` arrives as a ratio (0.0441), not a percentage
-            "change_pct": _round((_num(s.get("change")) or 0) * 100, 2),
-            "reason": ev.get("alert_reason"),
-        })
-
-    note = ""
-    if not rows:
-        note = (f"{market} 当前无异动"
-                + (f"（其他市场有 {other} 条，休市时段属正常）" if other else ""))
-    return rows, note
-
-
-def _num(v) -> Optional[float]:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _round(v: Optional[float], digits: int) -> Optional[float]:
-    return None if v is None else round(v, digits)
+            "movers": await screener_board(market, board)}
 
 
 @app.get("/api/watchlist")
@@ -421,8 +332,8 @@ def api_watchlist(group: str = Query("", description="Group name; default is the
         items.append({
             "symbol": yahoo,
             "name": sec.name,
-            "price": _round(price, 3),
-            "change_pct": _round((price - prev) / prev * 100, 2)
+            "price": rounded(price, 3),
+            "change_pct": rounded((price - prev) / prev * 100, 2)
             if price and prev else None,
         })
     items.sort(key=lambda r: (r["change_pct"] is None, -(r["change_pct"] or 0)))
@@ -816,13 +727,14 @@ def api_proposals(limit: int = Query(30, ge=1, le=200)):
 
 @app.get("/api/scheduler")
 def api_scheduler():
-    from src.config import ENABLE_SCHEDULER
+    from src.config import ENABLE_SCHEDULER, MULTI_AGENT_ENABLED, SCAN_MODE
+    mode = SCAN_MODE if MULTI_AGENT_ENABLED else "single_agent"
     sched = getattr(app.state, "scheduler", None)
     if not sched:
-        return {"enabled": ENABLE_SCHEDULER, "jobs": [], "overdue": []}
+        return {"enabled": ENABLE_SCHEDULER, "jobs": [], "overdue": [], "scan_mode": mode}
     from datetime import datetime, timezone
     from src.scheduler.runner import next_runs, overdue_jobs
-    return {"enabled": True, "jobs": next_runs(sched),
+    return {"enabled": True, "jobs": next_runs(sched), "scan_mode": mode,
             "overdue": overdue_jobs(sched, datetime.now(timezone.utc))}
 
 

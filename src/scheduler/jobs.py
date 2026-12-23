@@ -123,8 +123,13 @@ async def run_session(market: str, phase: str) -> None:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         from src import observability
         usage.record(f"{market}:{phase}", model_name, tin, tout)
+        scan = diagnostics.get("scan", {})
+        if scan.get("mode") == "agent":
+            scan_tokens = scan.get("input_tokens", 0) + scan.get("output_tokens", 0)
+            summary += f"\n已记录用量 · 选股 {scan_tokens:,} / 全轮 {tin + tout:,} tokens"
         failure = diagnostics.get("outcome") in {
-            "scan_error", "account_unavailable", "invalid_response", "no_analysts", "no_candidates"
+            "scan_error", "account_unavailable", "invalid_response", "no_analysts", "no_candidates",
+            "over_budget", "supervisor_error", "no_quotes",
         }
         observability.record_run(
             source=f"{market}:{phase}", model=model_name, ok=not failure,
