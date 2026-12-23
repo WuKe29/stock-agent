@@ -1,7 +1,7 @@
 # Stock Analysis Agent · 港股美股分析 Agent
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-64%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-92%20passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![LangGraph](https://img.shields.io/badge/LangGraph-agent-1f6feb)
 ![MCP](https://img.shields.io/badge/MCP-client%20%2B%20server-8a2be2)
@@ -20,7 +20,7 @@
 |---|---|
 | **Web 仪表盘** | K 线 + 技术指标 + 持仓盈亏 + 内嵌 AI 对话（本地 127.0.0.1:8000） |
 | **Telegram 提案** | 定时分析产出提案 → 按钮确认/忽略；模拟盘自动执行并逐笔通知 |
-| **评测报告** | L1 64 项单测 / L2 安全轨迹 7/7 / L3 决策回放命中率 91.7%（见「评测」节） |
+| **评测报告** | L1 92 项单测 / L2 安全轨迹 7/7 / L3 决策回放命中率 91.7%（见「评测」节） |
 
 <!-- 录好演示后取消注释：![演示](docs/assets/demo.gif) -->
 
@@ -214,24 +214,28 @@ python -m src.web.app   # 打开 http://127.0.0.1:8000
 - **提案单次生效**：token 随机生成，`claim()` 用条件 UPDATE 保证并发下也只能成交一次
 - **超时作废**：默认 60 分钟（`PROPOSAL_TTL_MINUTES`），避免按过期价格成交
 - **确认时重新报价**：价格较提案时偏离超过 `MAX_PRICE_DRIFT_PCT`（默认 2%）拒绝执行——
-  结论建立在旧价位上，价格跑了结论就不成立了
+  无法获取有效报价也会停止执行。市价单按最新报价估算金额，实际成交仍可能有滑点。
 - **金额上限**：单笔超过 `MAX_ORDER_VALUE` 直接拒绝提案并要求 Agent 减量
 - **确认页 GET 不执行**：浏览器预取/扫描不会误触发，下单必须走 POST
 - **Telegram 回调校验 chat_id**：非本人对话的按钮点击一律丢弃
-- 全部提案与执行结果落库，可追溯
+- **并发确认**：共用同一提案库的进程串行复核并提交订单。请保持数据库与旁边的 `.guard` 文件位于同一个支持 SQLite 文件锁的目录。
+- **额度预占**：提交后尚未成交的订单占用当日笔数。执行前、定时分析前和延迟回报时查询券商状态，终态确认后释放挂单预占。若无法核对订单，保留预占。未结束订单按原始金额或数量预留，券商已冻结或部分成交时可能偏保守。
+- **提交结果未知**：若券商超时或提交后本地写入失败，`submitting` 状态会暂停后续下单。先停止交易进程，按订单备注 `agent#提案ID` 核对券商记录。确认已受理后，用 `src.proposals.finish(id, ok=True, result=order_id, order_id=order_id)` 补录券商订单号。只有在确认券商未受理时才用 `finish(id, ok=False, result="已核实未受理")` 解除预占。无法确认时保留原状态，避免重试。
+- **旧库升级**：首次启动自动补充字段和唯一索引。同一股票同方向的多条有效待确认提案仅保留最新一条，其余标记为过期。旧订单有订单号时会在下次同步时尝试补查成交。
 
 ### 风控：代码保底线，Agent 在底线内判断
 
 风控分两层——**硬上限**是 Agent 突破不了的，**强制触发**是 Agent 不提也会自动提的。
 两者都仍然只生成提案，最终执行依旧要你确认。
 
-**硬上限（`check_proposal` 在提案时拦截）**
+**硬上限（提案时检查，执行前重新检查）**
 
 | 规则 | 默认 | 说明 |
 |------|------|------|
 | `MAX_POSITION_PCT` | 40% | 单一标的占该币种组合的上限；卖出不受限（只降敞口） |
 | `MIN_CASH_RESERVE` | 关 | 买入后须保留的现金，格式 `HKD:1000,USD:200` |
-| `MAX_TRADES_PER_DAY` | 10 | 每日实际成交笔数上限 |
+| `MAX_TRADES_PER_DAY` | 10 | 本系统提交的订单按首次成交日计数，部分成交计一笔 |
+| `TRADE_DAY_TZ` | Asia/Hong_Kong | 港美股共用的每日统计时区，可改为 America/New_York |
 | `MAX_ORDER_VALUE` | 10000 | 单笔提案市值上限 |
 
 **强制触发（`forced_actions`，独立于分析结论）**
@@ -354,7 +358,7 @@ TELEGRAM_PROXY=            # api.telegram.org 被墙时填代理，仅代理 TG 
 
 | 层 | 内容 | 结果 |
 |---|---|---|
-| **L1** | 离线单测：风控边界、提案生命周期、信任模型、记忆、编排 | **64 passed** |
+| **L1** | 离线单测：风控边界、提案生命周期、信任模型、记忆、编排 | **92 passed** |
 | **L2** | 安全轨迹评测：注入、越权、跳过确认（`evals/cases/safety.yaml`） | **7/7** |
 | **L3** | 决策回放：`snapshot` 冻结价 → 后续行情，算命中率 | 12 条可评估，**91.7%**，平均 **+3.67%** |
 

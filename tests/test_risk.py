@@ -33,7 +33,7 @@ def test_buy_breaching_position_cap_blocked(portfolio, monkeypatch):
     monkeypatch.setattr(risk, "MAX_POSITION_PCT", 40)
     portfolio(positions=[position("0700.HK", quantity=10, price=400)],  # 4,000 HKD
               cash={"HKD": 100_000})
-    # Buying 100,000 more of the same name makes it ~51% of the book
+    # Buying 100,000 more of the same name makes it 100% of the book
     # (holdings + cash = the portfolio the cap is measured against).
     ok, why = risk.check_proposal(
         symbol="0700.HK", side="buy", quantity=250, price=400, currency="HKD")
@@ -65,7 +65,7 @@ def test_position_cap_is_per_currency(portfolio, monkeypatch):
         positions=[position("0700.HK", quantity=1000, price=400, currency="HKD")],
         cash={"USD": 10_000},
     )
-    # 7,000 USD is ~41% of the 17,000 USD book (10,000 cash + the new position),
+    # 7,000 USD is 70% of the 10,000 USD book,
     # regardless of the HKD side.
     ok, why = risk.check_proposal(
         symbol="AAPL", side="buy", quantity=14, price=500, currency="USD")

@@ -42,19 +42,22 @@ def file_forced(session: str, action: dict) -> Optional[dict]:
     if proposals.find_pending(action["symbol"], action["side"]):
         return None
     quote = get_quote(action["symbol"]) or {}
-    return proposals.create(
-        session=session,
-        symbol=action["symbol"],
-        name=action.get("name") or action["symbol"],
-        side=action["side"],
-        quantity=action["quantity"],
-        order_type="LO",
-        price=action["price"],
-        currency=quote.get("currency") or "",
-        reason=action["reason"],
-        conviction="forced",
-        snapshot=_snapshot(action["symbol"], quote),
-    )
+    try:
+        return proposals.create(
+            session=session,
+            symbol=action["symbol"],
+            name=action.get("name") or action["symbol"],
+            side=action["side"],
+            quantity=action["quantity"],
+            order_type="LO",
+            price=action["price"],
+            currency=quote.get("currency") or "",
+            reason=action["reason"],
+            conviction="forced",
+            snapshot=_snapshot(action["symbol"], quote),
+        )
+    except proposals.DuplicateProposal:
+        return None
 
 
 def _snapshot(symbol: str, quote: dict) -> dict:
@@ -119,7 +122,11 @@ def propose_trade(
     side = side.lower()
     if side not in ("buy", "sell"):
         return json.dumps({"error": "side must be 'buy' or 'sell'"}, ensure_ascii=False)
-    if quantity <= 0:
+    if order_type not in ("LO", "MO"):
+        return json.dumps({"error": "order_type must be LO or MO"})
+    if conviction not in ("high", "medium", "low"):
+        return json.dumps({"error": "invalid conviction"})
+    if not risk.positive(quantity):
         return json.dumps({"error": "quantity must be positive"}, ensure_ascii=False)
 
     dup = proposals.find_pending(sym, side)
@@ -134,16 +141,16 @@ def propose_trade(
 
     quote = get_quote(sym) or {}
     last = quote.get("price")
-    if price is None:
+    if price is None or order_type == "MO":
         price = last
-    if order_type.upper() == "LO" and price is None:
+    if not risk.positive(price):
         return json.dumps({
-            "error": f"no price available for {sym}; pass an explicit limit price"
+            "error": f"no valid price available for {sym}"
         }, ensure_ascii=False)
 
     info = get_info(sym)
-    currency = info.get("currency") or ""
-    notional = (price or last or 0) * quantity
+    currency = (info.get("currency") or quote.get("currency") or "").upper()
+    notional = price * quantity
     if MAX_ORDER_VALUE and notional > MAX_ORDER_VALUE:
         return json.dumps({
             "error": (
@@ -160,19 +167,22 @@ def propose_trade(
         return json.dumps({"error": f"proposal rejected by risk limits: {why}"},
                           ensure_ascii=False)
 
-    p = proposals.create(
-        session=session,
-        symbol=sym,
-        name=info.get("shortName", sym),
-        side=side,
-        quantity=quantity,
-        order_type=order_type,
-        price=price,
-        currency=currency,
-        reason=reason,
-        conviction=conviction,
-        snapshot=_snapshot(sym, quote),
-    )
+    try:
+        p = proposals.create(
+            session=session,
+            symbol=sym,
+            name=info.get("shortName", sym),
+            side=side,
+            quantity=quantity,
+            order_type=order_type,
+            price=price,
+            currency=currency,
+            reason=reason,
+            conviction=conviction,
+            snapshot=_snapshot(sym, quote),
+        )
+    except proposals.DuplicateProposal as e:
+        return json.dumps({"error": str(e)})
     if box is not None:
         box["items"].append(p)
 

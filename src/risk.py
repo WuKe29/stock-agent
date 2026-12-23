@@ -16,6 +16,7 @@ into one "portfolio value" would need an FX rate whose staleness we can't
 vouch for, and a wrong denominator silently loosens every limit.
 """
 
+import math
 import os
 from typing import Any, Optional
 
@@ -77,27 +78,44 @@ def _currency_totals(positions: list[dict], cash: list[dict]) -> dict[str, dict]
     return out
 
 
+def positive(value):
+    return isinstance(value, (float, int)) and math.isfinite(value) and value > 0
+
+
 def check_proposal(
     *, symbol: str, side: str, quantity: float, price: Optional[float],
-    currency: str,
+    currency: str, outstanding=(), forced=False,
 ) -> tuple[bool, str]:
     """Enforce the hard caps. Returns (allowed, reason_when_blocked)."""
     from src import proposals
     from src.portfolio import cash_balances, snapshot
 
-    if MAX_TRADES_PER_DAY and proposals.executed_today() >= MAX_TRADES_PER_DAY:
+    if (side not in ("buy", "sell") or not positive(quantity) or not positive(price)
+            or not positive(price * quantity)):
+        return False, "订单方向、数量或价格无效"
+    forced = forced and side == "sell"
+    pending = sum(not r["filled_at"] for r in outstanding)
+    if not forced and MAX_TRADES_PER_DAY and proposals.executed_today() + pending >= MAX_TRADES_PER_DAY:
         return False, (
-            f"今日成交已达上限 {MAX_TRADES_PER_DAY} 笔，不再接受新提案。"
+            f"今日成交及挂单已达上限 {MAX_TRADES_PER_DAY} 笔，不再接受新提案。"
         )
 
+    key = proposals.symbol_key(symbol)
+    same = [r for r in outstanding if r["symbol_key"] == key and r["side"] == side]
+    port = snapshot()
+    if port.get("error"):
+        return False, "无法读取持仓"
+    positions = port.get("positions", [])
+    holdings = [p for p in positions if proposals.symbol_key(p["symbol"]) == key]
     if side == "sell":
         # Sells only reduce exposure, so no cap applies — but they must be
         # backed by shares. Without this, a fresh account happily proposes
         # selling a stock it does not own (seen: a 9660.HK sell in an empty
         # paper book), which only fails later, at the broker.
-        positions = snapshot().get("positions", [])
-        held_qty = sum((p.get("quantity") or 0) for p in positions
-                       if p["symbol"] == symbol)
+        held_qty = sum(p.get("available_quantity", p["quantity"]) for p in holdings)
+        held_qty -= sum(r["quantity"] for r in same)
+        if not math.isfinite(held_qty):
+            return False, "可卖数量无效"
         if held_qty <= 0:
             return False, f"账户没有 {symbol} 的持仓，不能卖出。"
         if quantity > held_qty:
@@ -105,40 +123,39 @@ def check_proposal(
                 f"卖出 {quantity:g} 股超过 {symbol} 持仓 {held_qty:g} 股。")
         return True, ""
 
-    if side != "buy" or not price:
-        return True, ""
-
-    port = snapshot()
-    positions = port.get("positions", [])
     totals = _currency_totals(positions, cash_balances())
     cur = (currency or "").upper()
     bucket = totals.get(cur, {"market_value": 0.0, "cash": 0.0})
     notional = price * quantity
 
-    reserve = _reserves().get(cur)
-    if reserve is not None:
-        remaining = bucket["cash"] - notional
-        if remaining < reserve:
-            return False, (
-                f"买入后 {cur} 现金将剩 {remaining:,.2f}，低于保留额 {reserve:,.2f}。"
-                f"（当前可用 {bucket['cash']:,.2f}）请减少数量。"
-            )
+    if not cur or not math.isfinite(bucket["cash"]) or not positive(notional):
+        return False, "币种、现金或交易金额无效"
+    if any(not positive(p.get("market_value")) for p in holdings):
+        return False, "无法确认当前持仓市值"
+    # Reserve open buys even if the broker has not frozen cash yet.
+    reserved = sum(float(r["reserved_value"] or r["price"] * r["quantity"])
+                   for r in outstanding if r["side"] == "buy" and r["currency"] == cur)
+    reserve = max(0, _reserves().get(cur, 0))
+    remaining = bucket["cash"] - reserved - notional
+    if remaining < reserve:
+        return False, (
+            f"买入后 {cur} 现金将剩 {remaining:,.2f}，低于保留额 {reserve:,.2f}。"
+            f"（当前可用 {bucket['cash']:,.2f}）请减少数量。"
+        )
 
     if MAX_POSITION_PCT:
-        held = sum(p.get("market_value") or 0.0
-                   for p in positions if p["symbol"] == symbol)
-        # The portfolio a position is measured against is holdings *plus cash*.
-        # Leaving cash out made a fresh account read its first position as 100%
-        # of the book, so every buy was refused and the paper account could
-        # never open a trade.
-        total_after = bucket["market_value"] + bucket["cash"] + notional
-        if total_after > 0:
-            pct_after = (held + notional) / total_after * 100
-            if pct_after > MAX_POSITION_PCT:
-                return False, (
-                    f"买入后 {symbol} 将占 {cur} 组合的 {pct_after:.1f}%，"
-                    f"超过 {MAX_POSITION_PCT:g}% 上限。请减少数量。"
-                )
+        held = sum(p["market_value"] for p in holdings)
+        held += sum(float(r["reserved_value"] or r["price"] * r["quantity"]) for r in same)
+        # A purchase converts cash to shares without increasing equity.
+        total_after = bucket["market_value"] + bucket["cash"]
+        if not positive(total_after):
+            return False, "组合总资产无效"
+        pct_after = (held + notional) / total_after * 100
+        if pct_after > MAX_POSITION_PCT:
+            return False, (
+                f"买入后 {symbol} 将占 {cur} 组合的 {pct_after:.1f}%，"
+                f"超过 {MAX_POSITION_PCT:g}% 上限。请减少数量。"
+            )
 
     return True, ""
 

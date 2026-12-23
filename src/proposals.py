@@ -8,6 +8,9 @@ SQLite because this must survive restarts — an unconfirmed proposal that
 silently vanished (or, worse, one that could be replayed) is a real-money bug.
 """
 
+from contextlib import contextmanager, closing
+from zoneinfo import ZoneInfo
+
 import json
 import os
 import secrets
@@ -44,8 +47,20 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
+class DuplicateProposal(ValueError):
+    pass
+
+
+def symbol_key(symbol: str) -> str:
+    s = symbol.strip().upper().removesuffix(".US")
+    if s.endswith(".HK"):
+        return (s[:-3].lstrip("0") or "0") + ".HK"
+    return s
+
+
 def init_db() -> None:
     with _lock, _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
         c.execute("""
             CREATE TABLE IF NOT EXISTS proposals (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,9 +88,22 @@ def init_db() -> None:
         c.execute("CREATE INDEX IF NOT EXISTS idx_status ON proposals(status)")
         # additive migrations for databases created by earlier versions
         have = {r["name"] for r in c.execute("PRAGMA table_info(proposals)")}
-        for col in ("snapshot", "order_id", "confirm_code"):
+        for col in ("snapshot", "order_id", "confirm_code", "symbol_key",
+                    "filled_at", "closed_at", "reserved_value"):
             if col not in have:
                 c.execute(f"ALTER TABLE proposals ADD COLUMN {col} TEXT")
+        if "symbol_key" not in have:
+            for r in c.execute("SELECT id,symbol FROM proposals ORDER BY id").fetchall():
+                c.execute("UPDATE proposals SET symbol_key=? WHERE id=?",
+                          (symbol_key(r["symbol"]), r["id"]))
+            c.execute("UPDATE proposals SET status=? WHERE status=? AND expires_at<=?",
+                      (EXPIRED, PENDING, datetime.now(timezone.utc).isoformat()))
+            # Keep only the newest pending authorization for each instrument.
+            c.execute("""UPDATE proposals SET status='expired' WHERE status='pending'
+                         AND id NOT IN (SELECT MAX(id) FROM proposals
+                         WHERE status='pending' GROUP BY symbol_key,side)""")
+        c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS unique_pending
+                     ON proposals(symbol_key,side) WHERE status='pending'""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_code ON proposals(confirm_code)")
 
 
@@ -100,9 +128,16 @@ def create(
         "order_type": order_type.upper(), "price": price, "currency": currency,
         "reason": reason, "conviction": conviction, "status": PENDING,
         "snapshot": json.dumps(snapshot, ensure_ascii=False) if snapshot else None,
-        "confirm_code": _new_code(),
+        "symbol_key": symbol_key(symbol),
     }
     with _lock, _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("UPDATE proposals SET status=? WHERE status=? AND expires_at<=?",
+                  (EXPIRED, PENDING, now.isoformat()))
+        if c.execute("SELECT 1 FROM proposals WHERE symbol_key=? AND side=? AND status=?",
+                     (row["symbol_key"], row["side"], PENDING)).fetchone():
+            raise DuplicateProposal(f"already pending: {symbol} {side}")
+        row["confirm_code"] = _new_code(c)
         cur = c.execute(
             f"INSERT INTO proposals ({','.join(row)}) "
             f"VALUES ({','.join('?' * len(row))})",
@@ -116,7 +151,7 @@ def create(
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
 
-def _new_code(length: int = 6) -> str:
+def _new_code(c, length: int = 6) -> str:
     """Short single-use code quoted in the proposal email and typed into a reply.
 
     Security rests on the code only existing inside the mail we sent, the same
@@ -124,11 +159,10 @@ def _new_code(length: int = 6) -> str:
     """
     while True:
         code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(length))
-        with _conn() as c:   # caller holds _lock
-            hit = c.execute(
-                "SELECT 1 FROM proposals WHERE confirm_code = ? AND status = ?",
-                (code, PENDING),
-            ).fetchone()
+        hit = c.execute(
+            "SELECT 1 FROM proposals WHERE confirm_code = ? AND status = ?",
+            (code, PENDING),
+        ).fetchone()
         if not hit:
             return code
 
@@ -189,9 +223,9 @@ def find_pending(symbol: str, side: str) -> Optional[dict]:
     now = datetime.now(timezone.utc).isoformat()
     with _lock, _conn() as c:
         r = c.execute(
-            "SELECT * FROM proposals WHERE symbol = ? AND side = ? "
+            "SELECT * FROM proposals WHERE symbol_key = ? AND side = ? "
             "AND status = ? AND expires_at > ? ORDER BY id DESC LIMIT 1",
-            (symbol, side.lower(), PENDING, now),
+            (symbol_key(symbol), side.lower(), PENDING, now),
         ).fetchone()
     return dict(r) if r else None
 
@@ -235,6 +269,7 @@ def claim(token: str) -> tuple[Optional[dict], str]:
     init_db()
     now = datetime.now(timezone.utc)
     with _lock, _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
         r = c.execute("SELECT * FROM proposals WHERE token = ?", (token,)).fetchone()
         if not r:
             return None, "not_found"
@@ -274,7 +309,7 @@ def finish(proposal_id: int, *, ok: bool, result: Any, order_id: str = "") -> No
     """Record the outcome of an executed (or failed) order."""
     with _lock, _conn() as c:
         c.execute(
-            "UPDATE proposals SET status = ?, result = ?, order_id = ? WHERE id = ?",
+            "UPDATE proposals SET status = ?, result = ?, order_id = ? WHERE id = ? AND status IN ('approved','submitting')",
             (EXECUTED if ok else FAILED,
              json.dumps(result, ensure_ascii=False, default=str),
              order_id or None,
@@ -282,16 +317,52 @@ def finish(proposal_id: int, *, ok: bool, result: Any, order_id: str = "") -> No
         )
 
 
-def executed_today() -> int:
-    """Orders actually placed today, for the daily trade cap."""
+@contextmanager
+def execution_guard():
+    """Serialize broker checks/submissions across processes without blocking the store."""
+    with closing(sqlite3.connect(str(_DB_PATH) + ".guard", timeout=30)) as guard:
+        guard.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def reserve(proposal_id: int, value: float):
+    # A crash after this commit requires reconciliation, never a blind retry.
+    with _conn() as c:
+        if c.execute("""UPDATE proposals SET status='submitting', reserved_value=?
+                        WHERE id=? AND status='approved'""",
+                     (value, proposal_id)).rowcount != 1:
+            raise RuntimeError("提案状态已变化")
+
+
+def outstanding():
     init_db()
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    with _lock, _conn() as c:
-        r = c.execute(
-            "SELECT COUNT(*) AS n FROM proposals WHERE status = ? AND created_at LIKE ?",
-            (EXECUTED, f"{today}%"),
-        ).fetchone()
-    return r["n"]
+    with _conn() as c:
+        rows = c.execute("""SELECT * FROM proposals WHERE status='submitting'
+            OR (status='executed' AND closed_at IS NULL AND order_id IS NOT NULL)""")
+        return [dict(r) for r in rows]
+
+
+def record_fill(order_id: str, filled_at: datetime | None, closed: bool):
+    with _conn() as c:
+        c.execute("""UPDATE proposals SET filled_at=COALESCE(filled_at,?),
+                     closed_at=COALESCE(closed_at,?) WHERE order_id=?""",
+                  (filled_at.astimezone(timezone.utc).isoformat() if filled_at else None,
+                   datetime.now(timezone.utc).isoformat() if closed else None, order_id))
+
+
+def day_bounds():
+    tz = ZoneInfo(os.getenv("TRADE_DAY_TZ", "Asia/Hong_Kong"))
+    start = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    return tuple(t.astimezone(timezone.utc).isoformat()
+                 for t in (start, start + timedelta(days=1)))
+
+
+def executed_today() -> int:
+    """Count each order on its first actual fill, including partial fills."""
+    init_db()
+    with _conn() as c:
+        return c.execute("""SELECT COUNT(DISTINCT order_id) FROM proposals
+                            WHERE filled_at >= ? AND filled_at < ?""", day_bounds()).fetchone()[0]
 
 
 def expire_stale() -> int:

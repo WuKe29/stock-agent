@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from src import proposals, risk
-from src.config import FILL_CHECK_DELAY, MAX_PRICE_DRIFT_PCT
+from src.config import FILL_CHECK_DELAY, MAX_PRICE_DRIFT_PCT, MAX_ORDER_VALUE
 from src.notify import notify
 from src.scheduler.calendar import MARKET_TZ, is_trading_day, today_in
 
@@ -64,6 +64,7 @@ async def run_session(market: str, phase: str) -> None:
 
     logger.info("%s: analysis starting", label)
     proposals.expire_stale()
+    await asyncio.to_thread(_refresh_orders)
 
     from src.portfolio import cash_balances, snapshot
     from src.tools.propose import collecting
@@ -172,7 +173,7 @@ def _apply_forced(session: str, positions: list[dict]) -> list[dict]:
 
 _STATUS_ZH = {
     "pending": "待确认", "approved": "已确认", "rejected": "用户忽略",
-    "executed": "已下单", "failed": "下单失败", "expired": "已过期未处理",
+    "submitting": "提交中或待核对", "executed": "已下单", "failed": "下单失败", "expired": "已过期未处理",
 }
 
 
@@ -322,71 +323,89 @@ async def execute_proposal(token: str) -> str:
             "already_claimed": "提案已被处理",
         }.get(why, f"提案状态为 {why.replace('already_', '')}，未执行")
 
-    drift = await asyncio.to_thread(_price_drift, p)
-    if drift is not None and abs(drift["pct"]) > MAX_PRICE_DRIFT_PCT:
-        note = (
-            f"⚠️ 未执行 #{p['id']} {p['symbol']}：价格已偏离\n"
-            f"提案价 {p['price']:g} → 现价 {drift['now']:g}"
-            f"（{drift['pct']:+.2f}%，超过 {MAX_PRICE_DRIFT_PCT}% 阈值）\n"
-            f"结论建立在旧价位上，请重新分析后再决定。"
-        )
-        proposals.finish(p["id"], ok=False, result=note)
-        logger.info("proposal %s aborted on price drift %.2f%%", p["id"], drift["pct"])
-        from src.notify.render import execution_html
-        await notify("交易未执行", note, kind="proposal", html=execution_html(
-            tone="warn",
-            headline=f"未执行 · {p['symbol']} 价格已偏离",
-            rows=[
-                ("标的", f"{p['symbol']} {p.get('name', '')}"),
-                ("提案价", f"{p['price']:g} {p.get('currency', '')}"),
-                ("当前价", f"{drift['now']:g} {p.get('currency', '')}"),
-                ("偏离", f"{drift['pct']:+.2f}%（阈值 {MAX_PRICE_DRIFT_PCT}%）"),
-            ],
-            note="结论建立在旧价位上，价格跑了结论就不成立了。请重新分析后再决定。",
-            title="交易未执行",
-        ))
-        return note
-
-    from src.notify.render import execution_html
-    try:
-        order_id = await asyncio.to_thread(_place_order, p)
-        proposals.finish(p["id"], ok=True, result=order_id, order_id=order_id)
-        action = "买入" if p["side"] == "buy" else "卖出"
-        msg = (
-            f"✅ 已下单 #{p['id']} {p['symbol']} "
-            f"{action} {p['quantity']:g} @ {p['price']:g}\n订单号 {order_id}"
-        )
-        html = execution_html(
-            tone="ok",
-            headline=f"已下单 · {p['symbol']} {action}",
-            rows=[
-                ("标的", f"{p['symbol']} {p.get('name', '')}"),
-                ("数量", f"{p['quantity']:g}"),
-                ("价格", f"{p['price']:g} {p.get('currency', '')}"),
-                ("订单号", order_id),
-            ],
-            note=f"已提交交易所，{FILL_CHECK_DELAY} 秒后会回报成交情况。"
-                 "限价单未必立即成交。",
-        )
+    outcome, msg, order_id = await asyncio.to_thread(_execute_checked, p)
+    logger.info("proposal %s: %s", p["id"], msg)
+    if order_id:
         asyncio.create_task(_report_fill(p, order_id))
-    except Exception as e:
-        proposals.finish(p["id"], ok=False, result=str(e))
-        msg = f"❌ 下单失败 #{p['id']} {p['symbol']}：{e}"
-        html = execution_html(
-            tone="fail",
-            headline=f"下单失败 · {p['symbol']}",
-            rows=[
-                ("标的", f"{p['symbol']} {p.get('name', '')}"),
-                ("方向", "买入" if p["side"] == "buy" else "卖出"),
-                ("数量", f"{p['quantity']:g}"),
-                ("价格", f"{p.get('price') or '市价'} {p.get('currency', '')}"),
-            ],
-            note=f"错误信息：{e}",
-        )
-
-    logger.info("proposal %s executed: %s", p["id"], msg)
-    await notify("交易执行结果", msg, kind="proposal", html=html)
+    try:
+        from src.notify.render import execution_html
+        await notify("交易执行结果", msg, kind="proposal", html=execution_html(
+            tone=outcome, headline=msg, rows=[("标的", p["symbol"])],
+            note="请以券商成交记录为准。", title="交易执行结果",
+        ))
+    except Exception:
+        logger.exception("execution notification failed for #%s", p["id"])
     return msg
+
+
+def _execute_checked(p):
+    """Keep the entire critical section in one worker, even on async cancellation."""
+    label = f"#{p['id']} {p['symbol']}"
+    order_id = None
+    try:
+        with proposals.execution_guard():
+            _refresh_orders()
+            value = _preflight(p, proposals.outstanding())
+            proposals.reserve(p["id"], value)
+            order_id = _place_order(p)
+            if not order_id:
+                raise SubmissionUnknown("未收到订单号")
+            proposals.finish(p["id"], ok=True, result=order_id, order_id=order_id)
+    except Exception as exc:
+        if order_id or isinstance(exc, SubmissionUnknown):
+            logger.exception("broker reconciliation required for %s", label)
+            detail = f"已提交，订单号 {order_id}，本地记录异常" if order_id else "提交结果未知"
+            return "warn", f"⚠️ {label} {detail}，请核对券商订单，勿重复下单", order_id
+        proposals.finish(p["id"], ok=False, result=str(exc))
+        return "fail", f"未执行 {label}：{exc}", None
+    action = "买入" if p["side"] == "buy" else "卖出"
+    price = "市价" if p["order_type"] == "MO" else f"{p['price']:g}"
+    return "ok", f"✅ 已下单 {label} {action} {p['quantity']:g} @ {price}，订单号 {order_id}", order_id
+
+
+def _validate_order(p):
+    if p["order_type"] not in ("LO", "MO") or p["side"] not in ("buy", "sell"):
+        raise ValueError("无效订单类型或方向")
+    if not risk.positive(p["quantity"]) or not risk.positive(p["price"]):
+        raise ValueError("无效数量或参考价格")
+
+
+def _preflight(p, outstanding):
+    from src.config import TRADING_ENABLED
+
+    _validate_order(p)
+    if not TRADING_ENABLED:
+        raise ValueError("TRADING_ENABLED=false，禁止下单")
+    if any(r["status"] == "submitting" for r in outstanding):
+        raise ValueError("有提交结果未知的订单，请先核对")
+    drift = _price_drift(p)
+    if not drift or not risk.positive(drift["now"]):
+        raise ValueError("无法获取有效行情")
+    if abs(drift["pct"]) > MAX_PRICE_DRIFT_PCT:
+        raise ValueError(f"价格已偏离 {drift['pct']:+.2f}%")
+    price = drift["now"] if p["order_type"] == "MO" else p["price"]
+    value = p["quantity"] * price
+    forced = p["side"] == "sell" and p["conviction"] == "forced"
+    if not risk.positive(value) or (not forced and MAX_ORDER_VALUE and value > MAX_ORDER_VALUE):
+        raise ValueError("订单金额无效或超过 MAX_ORDER_VALUE")
+    ok, reason = risk.check_proposal(
+        symbol=p["symbol"], side=p["side"], quantity=p["quantity"],
+        price=price, currency=p["currency"], outstanding=outstanding, forced=forced,
+    )
+    if not ok:
+        raise ValueError(reason)
+    if datetime.fromisoformat(p["expires_at"]) <= datetime.now(timezone.utc):
+        raise ValueError("提案已过期")
+    return value
+
+
+def _refresh_orders():
+    for row in proposals.outstanding():
+        if row["order_id"]:
+            try:
+                _order_status(row["order_id"])
+            except Exception:
+                logger.warning("retaining reservation for %s", row["order_id"], exc_info=True)
 
 
 async def auto_confirm_loop(interval: float = 15.0) -> None:
@@ -418,7 +437,7 @@ def _price_drift(p: dict) -> dict | None:
         return None
     try:
         from src.datasource import get_quote
-        now = (get_quote(p["symbol"]) or {}).get("price")
+        now = (get_quote(p["symbol"].removesuffix(".US")) or {}).get("price")
         if not now:
             return None
         return {"now": now, "pct": (now - p["price"]) / p["price"] * 100}
@@ -452,11 +471,17 @@ async def _report_fill(p: dict, order_id: str) -> None:
         tone, headline = "ok", f"已成交 · {p['symbol']}"
         rows.insert(2, ("成交价", f"{detail.get('executed_price')} {p.get('currency', '')}"))
         note = ""
+    elif detail.get("closed"):
+        text = f"订单已结束 #{p['id']} {p['symbol']}：成交 {filled:g} 股（{status}）"
+        tone, headline, note = "info", "订单已结束", "剩余数量未成交。"
     elif filled:
         text = (f"◐ 部分成交 #{p['id']} {p['symbol']}：{filled:g}/{p['quantity']:g} 股"
                 f"，剩余挂单中（{status}）")
         tone, headline = "warn", f"部分成交 · {p['symbol']}"
         note = "剩余部分仍在挂单，可能在收盘前成交，也可能不会。"
+    elif p["order_type"] == "MO":
+        text = f"⏳ 市价单尚未成交 #{p['id']} {p['symbol']}（{status}）"
+        tone, headline, note = "info", "尚未成交", "请核对券商订单。"
     else:
         text = (f"⏳ 尚未成交 #{p['id']} {p['symbol']}（{status}）\n"
                 f"限价 {p['price']:g}，订单仍在挂单中。")
@@ -477,15 +502,35 @@ def _order_status(order_id: str) -> dict:
     if ctx is None:
         raise RuntimeError("长桥交易接口未连接")
     o = ctx.order_detail(order_id)
+    status = str(o.status).split(".")[-1]
+    closed = status in {"Filled", "Canceled", "Expired", "Rejected", "PartialWithdrawal"}
+    filled_at = None
+    if o.executed_quantity:
+        times = [h.time for h in (o.history or [])
+                 if str(h.status).split(".")[-1] in {"PartialFilled", "Filled"}]
+        if not times:
+            # A cancellation timestamp is not a fill timestamp.
+            times = [e.trade_done_at for e in ctx.history_executions(symbol=o.symbol)
+                     if str(e.order_id) == order_id]
+        if not times:
+            raise RuntimeError("无法核实首次成交时间")
+        filled_at = min(times)
+    proposals.record_fill(order_id, filled_at, closed)
     return {
+        "closed": closed,
         "status": str(o.status),
         "executed_quantity": float(o.executed_quantity or 0),
         "executed_price": float(o.executed_price) if o.executed_price else None,
     }
 
 
+class SubmissionUnknown(RuntimeError):
+    """The broker may have received this order. Never resubmit automatically."""
+
+
 def _place_order(p: dict) -> str:
     """Blocking order submit. Returns the broker order id."""
+    _validate_order(p)
     from decimal import Decimal
 
     from longport.openapi import OrderSide, OrderType, TimeInForceType
@@ -503,7 +548,7 @@ def _place_order(p: dict) -> str:
     if ctx is None:
         raise RuntimeError("长桥交易接口未连接")
 
-    lb_symbol = to_lb_symbol(p["symbol"])
+    lb_symbol = to_lb_symbol(proposals.symbol_key(p["symbol"]))
     if lb_symbol is None:
         # Indexes and unsupported exchanges have no tradable Longbridge symbol.
         # Better to fail loudly than to hand the broker something malformed.
@@ -522,7 +567,13 @@ def _place_order(p: dict) -> str:
             raise RuntimeError("限价单缺少价格")
         kwargs["submitted_price"] = Decimal(str(p["price"]))
 
-    return str(ctx.submit_order(**kwargs).order_id)
+    try:
+        order_id = ctx.submit_order(**kwargs).order_id
+    except Exception as exc:
+        raise SubmissionUnknown("券商未确认提交结果") from exc
+    if not order_id:
+        raise SubmissionUnknown("未收到订单号")
+    return str(order_id)
 
 
 async def handle_telegram_callback(data: str, cq: dict) -> str:

@@ -27,6 +27,7 @@ def snapshot() -> dict[str, Any]:
                     "symbol": str(p.symbol),
                     "name": str(p.symbol_name),
                     "quantity": qty,
+                    "available_quantity": float(p.available_quantity or 0),
                     "cost_price": float(p.cost_price) if p.cost_price is not None else None,
                     "currency": str(p.currency),
                 })
